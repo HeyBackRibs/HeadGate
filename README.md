@@ -1,8 +1,20 @@
-# HeadGate
+<div align="center">
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Rust Control Plane](https://img.shields.io/badge/headgatectl-Rust_2021-orange.svg)](tools/headgatectl) [![Zero-Dep Runner](https://img.shields.io/badge/Node-22%2B_Zero_Deps-green.svg)](.github/headgate/scripts/run-fast-review.js) [![Providers](https://img.shields.io/badge/LLM-xAI_Grok_%7C_Anthropic_%7C_OpenAI-black.svg)](docs/grok-and-providers.md)
+<p><img src="assets/social-preview.png" alt="HeadGate — AI code review and risk-based merge checks" width="100%" /></p>
 
-**Fail-closed AI PR risk gate and multi-provider code review control plane.** HeadGate enforces deterministic Rust policy evaluation, parallel 21-rule Go preflight analysis, cross-round finding reconciliation, and zero-retention LLM inference (`xai` `/v1/responses` `store: false`) across GitHub Actions.
+<p><strong>Fail-closed AI PR risk gate and multi-provider code review control plane in Rust &amp; zero-dep Node.js.</strong></p>
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](LICENSE) [![headgatectl Rust 2021](https://img.shields.io/badge/headgatectl-Rust_2021-orange.svg)](tools/headgatectl) [![Node 22+ Zero Deps](https://img.shields.io/badge/Node-22%2B_Zero_Deps-10B981.svg)](.github/headgate/scripts/run-fast-review.js) [![LLM Providers](https://img.shields.io/badge/LLM-Anthropic_Claude_%7C_xAI_Grok_%7C_OpenAI-6366F1.svg)](docs/grok-and-providers.md) [![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-38BDF8.svg)](https://github.com/HeyBackRibs/headgate/releases/tag/v1.0.0)
+
+<p><a href="#architecture">Architecture</a> · <a href="#performance--codebase-footprint">Performance</a> · <a href="#quickstart">Quickstart</a> · <a href="#risk-policy-matrix">Risk Tiers</a> · <a href="#fail-closed-security-model">Security Model</a> · <a href="#templates--documentation">Docs</a></p>
+
+</div>
+
+---
+
+HeadGate enforces deterministic Rust policy evaluation, parallel 21-rule Go preflight analysis, and cross-round finding reconciliation across GitHub Actions — routing LLM reviews cleanly across **Anthropic Claude**, **xAI Grok** (`/v1/responses`, `store: false`), and **OpenAI-compatible** endpoints.
+
+## Architecture
 
 ![HeadGate Architecture](assets/headgate-architecture.svg)
 
@@ -17,18 +29,21 @@ Benchmarked on 2-core 2.30 GHz Linux (10-run median) against the pre-consolidati
 | Behavioral fixture parity (`headgatectl parity --fixtures ...`) | `194.90 ms` | **`3.84 ms`** (`run-fixtures.sh`: `14.00 ms`) | **50.8x faster** |
 | Single-file preflight (`headgatectl preflight --path .../main.rs`) | `77.30 ms` | **`3.17 ms`** (`make demo-preflight`: `9.87 ms`) | **24.4x faster** |
 | 500-file Go preflight (~90.5k LOC clean / ~92.5k LOC func-heavy) | — | **`16.00 ms`** (`11.50 ms` inner) / **`20.63 ms`** (`16.00 ms` inner) | Single-pass bitflags |
-| Tracked codebase size (excl. `Cargo.lock`) | `32,954` lines / `161` files | **`9,837` lines** (`111` files) | **70.1% smaller** |
+| Tracked codebase size (text, excl. `Cargo.lock`) | `32,954` lines / `161` files | **`9,856` lines** (`111` text files) | **70.1% smaller** |
 
 ## Quickstart
 
 ```bash
-make headgatectl-build && make test-all                              # Build release CLI & run 30 Rust + 8 Node tests
-make bench                                                           # Run 10-iteration reproducible benchmark suite
-node scripts/headgate-local-review.js --sample --dry-run --json      # Zero-key dry-run demo (<10 ms review engine)
-XAI_API_KEY=... node scripts/headgate-local-review.js --provider xai # Live review via xAI Grok (/v1/responses, store:false)
+make headgatectl-build && make test-all                                       # Build release CLI & run 30 Rust + 8 Node tests
+make bench                                                                    # Run 10-iteration reproducible benchmark suite
+node scripts/headgate-local-review.js --sample --dry-run --json               # Zero-key dry-run demo (<10 ms review engine)
+ANTHROPIC_API_KEY=... node scripts/headgate-local-review.js --provider anthropic  # Live review via Anthropic Claude
+XAI_API_KEY=... node scripts/headgate-local-review.js --provider xai              # Live review via xAI Grok (store: false)
 ```
 
-## Risk Policy Matrix (`R0–R3`)
+## Risk Policy Matrix
+
+Deterministic `R0–R3` risk classification ensures automation accelerates safe changes while high-impact edits always gate on human judgment:
 
 | Tier | Scope & Triggers | Gate Decision | Automation |
 | :---: | :--- | :--- | :--- |
@@ -50,7 +65,11 @@ XAI_API_KEY=... node scripts/headgate-local-review.js --provider xai # Live revi
 
 ## Multi-Provider Routing
 
-Precedence: CLI `--provider` > `HEADGATE_PROVIDER` > base `.headgate.yml` `provider` > `xai`. Supports `xai` (`grok-4.3` / `grok-4.7`, `/v1/responses`, `store: false`), `anthropic` (`claude-sonnet-4-6` / `claude-opus-4-6`), and `openai-compatible` (`gpt-5.4`, `HEADGATE_OPENAI_BASE_URL` / `OPENAI_BASE_URL` `/v1/chat/completions`). See [docs/grok-and-providers.md](docs/grok-and-providers.md).
+Resolution precedence: CLI `--provider` > `HEADGATE_PROVIDER` > base `.headgate.yml` `provider` > `xai`. See [docs/grok-and-providers.md](docs/grok-and-providers.md).
+
+- **`anthropic`:** `claude-sonnet-4-6` / `claude-opus-4-6` via `ANTHROPIC_API_KEY` (`/v1/messages`).
+- **`xai`:** `grok-4.3` / `grok-4.7` via `XAI_API_KEY` (`/v1/responses` with `store: false` zero-retention).
+- **`openai-compatible`:** `gpt-5.4` (overridable via `HEADGATE_MODEL`) at `HEADGATE_OPENAI_BASE_URL` / `OPENAI_BASE_URL` (`/v1/chat/completions`).
 
 ## `headgatectl` CLI & 21 Go Preflight Rules
 
