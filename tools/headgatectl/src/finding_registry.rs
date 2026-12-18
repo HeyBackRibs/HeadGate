@@ -1,5 +1,5 @@
 use crate::evaluate_gate::{fetch_reviews, Review};
-use crate::ledger::{contains_id_token, extract_ledger_findings, sanitize_table_cell, sanitize_text, LedgerExtract};
+use crate::ledger::{extract_ledger_findings, sanitize_table_cell, sanitize_text, LedgerExtract};
 use crate::prior_context::PriorContextInput;
 use crate::util::{extract_fence_blocks, is_blocking_sev, jptr, jstr, write_str, BOT_LOGIN};
 use serde_json::{json, Value};
@@ -91,7 +91,8 @@ fn build_entries(reviews: &[&Review], head_sha: &str) -> (Vec<Entry>, Vec<Value>
                         jptr(f, "/location/path").to_string(),
                         f.pointer("/location/start_line").and_then(Value::as_u64).unwrap_or(0),
                     );
-                    let print = format!("{path}#{}#{}", line / 10, jstr(f, "category").to_ascii_lowercase());
+                    // Nearby advice must never replace a blocker in the same ten-line window.
+                    let print = format!("{path}#{line}#{id}#{}", jstr(f, "category").to_ascii_lowercase());
                     let entry = groups.entry(print.clone()).or_insert_with(|| {
                         order.push(print.clone());
                         Entry {
@@ -144,19 +145,23 @@ fn build_entries(reviews: &[&Review], head_sha: &str) -> (Vec<Entry>, Vec<Value>
             let Ok(parsed) = serde_json::from_str::<Value>(raw_blk) else { continue };
             for ce in parsed.get("entries").and_then(Value::as_array).into_iter().flatten() {
                 let (rref, st) = (jstr(ce, "prior_finding_ref"), jstr(ce, "status"));
-                if rref.is_empty() || st.is_empty() {
+                // A maintainer disposition is scoped to the reviewed file version.
+                // Revalidate permission, comment and path on every new review.
+                if ce.get("maintainer_comment_id").is_some() || rref.is_empty() || st.is_empty() {
                     continue;
                 }
-                let mut mapped = false;
-                for entry in groups.values_mut() {
-                    if entry.ids.iter().any(|id| contains_id_token(rref, id)) {
-                        entry.claim_history.push(format!("r{round}:{st}:{rref}"));
-                        entry.latest_claim = Some(st.to_ascii_uppercase());
-                        entry.last_claim_round = round;
-                        mapped = true;
-                    }
-                }
-                if !mapped {
+                // Bind exactly one *prior* record. A reused ID alone is ambiguous.
+                let mut matches = groups.values_mut().filter(|e| {
+                    e.first_seen_round < round
+                        && (e.ids.join(", ") == rref
+                            || format!("{} ({}:{}, r{})", e.ids.join(", "), e.path, e.line, e.first_seen_round) == rref)
+                });
+                let matched = matches.next();
+                if let Some(entry) = matched.filter(|_| matches.next().is_none()) {
+                    entry.claim_history.push(format!("r{round}:{st}:{rref}"));
+                    entry.latest_claim = Some(st.to_ascii_uppercase());
+                    entry.last_claim_round = round;
+                } else {
                     unmapped.push(json!({ "round": round, "prior_finding_ref": sanitize_text(rref, 200), "status": sanitize_text(st, 24) }));
                 }
             }
@@ -301,6 +306,25 @@ mod tests {
             commit_id: Some("h1".into()), user: Some(User { login: Some(BOT_LOGIN.into()), user_type: Some("Bot".into()) }),
             body: Some("<!-- headgate-findings-ledger\n{\"findings\":[{\"id\":\"GO-001\",\"severity\":\"high\",\"category\":\"correctness\",\"location\":{\"path\":\"a.go\",\"start_line\":12},\"evidence\":\"nil deref\"}]}\n-->".into()),
         };
+        let mut decision = r.clone();
+        decision.id = Some(2);
+        decision.body = Some(
+            "```json-reconciliation\n{\"entries\":[{\"prior_finding_ref\":\"GO-001\",\"status\":\"SUPERSEDED\",\"maintainer_comment_id\":42}]}\n```".into(),
+        );
+        assert!(build_entries(&[&r, &decision], "h1").0[0].latest_claim.is_none());
+        let mut moved = r.clone();
+        moved.id = Some(3);
+        moved.body = Some(r.body.as_ref().unwrap().replace("12", "15").replace("high", "medium"));
+        let mut claim = decision.clone();
+        claim.id = Some(4);
+        claim.body = Some(decision.body.as_ref().unwrap().replace(",\"maintainer_comment_id\":42", ""));
+        let entries = build_entries(&[&r, &moved, &claim], "h1").0;
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.latest_claim.is_none()));
+        claim.body = Some(claim.body.as_ref().unwrap().replace("GO-001", "GO-001 (a.go:15, r2)"));
+        let entries = build_entries(&[&r, &moved, &claim], "h1").0;
+        assert!(entries[0].latest_claim.is_none());
+        assert_eq!(entries[1].latest_claim.as_deref(), Some("SUPERSEDED"));
         let rep = run_finding_registry(&PriorContextInput {
             context_file: ctx,
             repo: "o/r".into(),
@@ -314,7 +338,7 @@ mod tests {
         let snap: Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join(SNAPSHOT_FILE_NAME)).unwrap()).unwrap();
         assert_eq!(snap["counts"]["open_current_blockers"], 1);
-        assert!(contains_id_token("GO-001 fixed", "GO-001") && !contains_id_token("GO-0012 fixed", "GO-001"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

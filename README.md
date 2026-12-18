@@ -34,7 +34,7 @@ Benchmarked on 2-core 2.30 GHz Linux (10-run median) against the pre-consolidati
 ## Quickstart
 
 ```bash
-make headgatectl-build && make test-all                                       # Build release CLI & run 30 Rust + 8 Node tests
+make headgatectl-build && make test-all                                       # Build release CLI and run the Rust and Node suites
 make bench                                                                    # Run 10-iteration reproducible benchmark suite
 node scripts/headgate-local-review.js --sample --dry-run --json               # Zero-key dry-run demo (<10 ms review engine)
 ANTHROPIC_API_KEY=... node scripts/headgate-local-review.js --provider anthropic  # Live review via Anthropic Claude
@@ -60,8 +60,27 @@ Deterministic `R0–R3` risk classification ensures automation accelerates safe 
 | Non-downgrade gate engine | [`evaluate_gate.rs`](tools/headgatectl/src/evaluate_gate.rs), [`workflow.rs`](tools/headgatectl/src/workflow.rs) | Rejects missing/malformed inputs; human `CHANGES_REQUESTED` always wins |
 | `gh` CLI wrapper & token scope | [`review_ops.rs`](tools/headgatectl/src/review_ops.rs) | Blocks unsafe flags/overrides; forbids `secrets.ACCESS_TOKEN` |
 | Base64 ledger & cross-round memory | [`ledger.rs`](tools/headgatectl/src/ledger.rs), [`finding_registry.rs`](tools/headgatectl/src/finding_registry.rs) | Tamper-resistant finding state + GraphQL thread reconciliation |
-| Zero-retention degraded runner | [`.github/headgate/scripts/run-fast-review.js`](.github/headgate/scripts/run-fast-review.js) | Fails closed (`REQUEST_CHANGES`) on API/parse failure; xAI `store: false` |
+| Zero-retention degraded runner | [`.github/headgate/scripts/run-fast-review.js`](.github/headgate/scripts/run-fast-review.js) | Leaves the gate pending on API or format failure. xAI uses `store: false` |
 | Runtime dependency audit | [`runtime_deps.rs`](tools/headgatectl/src/runtime_deps.rs) | Enforces `RUNTIME_FILES` closure across workflows and actions |
+
+## Review rounds and maintainer decisions
+
+The first review covers the full PR. The second and third check prior blockers and the patch since the last reviewed commit. Group variants by cause and use stable acceptance criteria. New evidence of a serious defect can reopen unchanged code. A duplicate request on a reviewed commit reuses its verdict unless a new authorized decision requires verification.
+
+Only critical and high findings block on severity. Give a reachable trigger, code evidence, material impact and a reproduction or causal chain. Medium findings are advice from R1 up. R2 may include useful low-severity advice. The runner omits info. Existing human gates, deterministic preflight and integrity checks still apply.
+
+A new decision verified on the same commit also consumes a round. After three rounds the ordinary review command stops. Remaining issues go to a maintainer. A new unreviewed commit stays pending. For a full review beyond the limit, run **HeadGate** manually with the PR number and `review_mode=audit`. A failed provider or format check is `INCONCLUSIVE`. Retry after correcting the cause. Use audit if another pass already submitted a review on that commit.
+
+Admins and maintainers can post one standalone PR comment per decision. Replace the ID and quoted reason with the actual finding and rationale.
+
+```text
+/headgate accept FAST-001 "Risk accepted for the documented input contract"
+/headgate by-design FAST-004 "Matches the supported API contract"
+/headgate false-positive FAST-005 "The test runs directly in the cloud job"
+/headgate follow-up FAST-002 "Tracked separately in the backlog"
+```
+
+Decisions are checked at the next review. The comment alone never approves a commit or closes a thread. The fast runner checks the author’s current role, comment history, exact finding and unchanged file. Edited comments, conflicting decisions, ambiguous IDs and preflight findings cannot waive a blocker. A change to the file or a new finding requires fresh verification. The reason remains in the linked comment. The deep and security prompts use the verified dispositions as review context.
 
 ## Multi-Provider Routing
 
@@ -91,8 +110,8 @@ Resolution precedence: CLI `--provider` > `HEADGATE_PROVIDER` > base `.headgate.
 
 | Suite | Command | Coverage |
 | :--- | :--- | :--- |
-| Rust Control Plane | `make headgatectl-check` | Format (`fmt`), `clippy -D warnings`, **30 Rust tests** (`19` unit + `6` CLI + `5` golden over `20` fixtures), release build |
-| Node.js Runner & CLI | `make test-js` | **8 zero-dependency Node tests** (`run-fast-review.test.js`, `weekly-report.test.js`, `headgate-local-review.test.js`) |
+| Rust Control Plane | `make headgatectl-check` | Format (`fmt`), `clippy -D warnings`, Rust unit, CLI and golden tests, release build |
+| Node.js Runner & CLI | `make test-js` | Zero-dependency Node tests for review, convergence, reporting and the local CLI |
 | Supply-Chain & Replay | `make test-guard && bash .github/headgate/tests/golden/run-fixtures.sh` | `RUNTIME_FILES` audit + golden fixture parity runner |
 
 ## Templates & Documentation

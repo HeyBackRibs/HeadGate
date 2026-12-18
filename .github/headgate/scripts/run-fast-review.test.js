@@ -6,7 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  resolveProvider, resolveApiKey, callProvider, callXai, callOpenAICompatible, parseFastReviewMarkdown, run,
+  resolveProvider, resolveApiKey, callProvider, callXai, callOpenAICompatible, parseFastReviewMarkdown, buildPrompt, run,
 } = require('./run-fast-review');
 
 const ROOT = path.resolve(__dirname, '../../..');
@@ -33,7 +33,7 @@ test('resolveProvider and resolveApiKey enforce provider order and fail closed',
   assert.throws(() => resolveApiKey('openai-compatible', {}, {}), /OPENAI_API_KEY/);
 });
 
-test('callXai defaults to store=false, fails closed on truncation, and degrades after 429 retries', async () => {
+test('callXai defaults to store=false, fails closed on truncation, and submits no review after 429 retries', async () => {
   let sent = null;
   const text = await callXai({
     apiKey: 'k', model: 'grok-4.7', prompt: 'Diff', env: {},
@@ -52,14 +52,78 @@ test('callXai defaults to store=false, fails closed on truncation, and degrades 
   );
 
   let calls = 0; let submitted = null;
-  const deg = await run({
+  await assert.rejects(run({
     provider: 'xai', expected, context: 'diff', env: { XAI_API_KEY: 'k', RISK_TIER: 'R2' }, sleep: noSleep,
     fetchImpl: async () => { calls += 1; return { ok: false, status: 429, headers: { get: () => null }, text: async () => 'limit' }; },
     submitReview: (_r, _p, payload) => { submitted = payload; },
-  });
+  }), (err) => err.availability === true);
   assert.equal(calls, 4);
-  assert.equal(deg.event, 'REQUEST_CHANGES');
-  assert.deepEqual(extractLedger(submitted.body).findings, []);
+  assert.equal(submitted, null);
+});
+
+test('advice follows the same tier policy in visible findings, the ledger and the verdict', () => {
+  const section = findingMd.slice(findingMd.indexOf('## Finding'));
+  const advice = ['medium', 'low', 'info'].map((severity) =>
+    section.replace('GROK-001', severity).replace('Severity: high', 'Severity: ' + severity));
+  const reconciliation = '## Prior Findings Reconciliation\n\nRetain prior decisions.';
+  const md = ['## Verdict: REQUEST_CHANGES', ...advice, reconciliation].join('\n\n');
+  for (const [tier, ids, event] of [
+    ['R0', [], 'APPROVE'], ['R1', ['medium'], 'APPROVE'], ['R2', ['medium', 'low'], 'APPROVE'],
+    ['R3', ['medium', 'low'], 'COMMENT'], ['unclassified', ['medium', 'low'], 'COMMENT'],
+  ]) {
+    const parsed = parseFastReviewMarkdown(md, expected, tier);
+    assert.equal(parsed.event, event);
+    assert.deepEqual([...parsed.body.matchAll(/^## Finding (\w+)/gm)].map((m) => m[1]), ids);
+    assert.deepEqual(extractLedger(parsed.body).findings.map((f) => f.id), ids);
+    assert.ok(parsed.body.includes(reconciliation));
+    assert.ok(parsed.body.startsWith(event === 'APPROVE' ? '## Verdict: Ship It' : '## Verdict: Human Review Required'));
+  }
+});
+
+test('mixed severity preserves the high impact of FAST-003 beside advisory parser edge cases', () => {
+  const blocker = findingMd.replace('GROK-001', 'FAST-003').replace('internal/client.go', 'src/parser.js')
+    .replace('Uses &http.Client{} without a timeout.', 'One resolution matches two distinct records.')
+    .replace('Slow upstream sockets exhaust worker goroutines.', 'The unresolved blocker closes automatically.')
+    .replace('Configure Timeout: 10 * time.Second on http.Client.', 'Require one exact reference per claim.');
+  const advisory = blocker.slice(blocker.indexOf('## Finding')).replace('FAST-003', 'FAST-002')
+    .replace('Severity: high', 'Severity: medium').replace('One resolution matches two distinct records.', 'Paths differ only in leading spaces.');
+  for (const tier of ['R0', 'R1', 'R2', 'R3', 'unclassified']) {
+    for (const severity of ['critical', 'high']) {
+      const md = blocker.replace('REQUEST_CHANGES', 'APPROVE').replace('Severity: high', 'Severity: ' + severity);
+      const parsed = parseFastReviewMarkdown(md + '\n\n' + advisory, expected, tier);
+      assert.equal(parsed.event, 'REQUEST_CHANGES');
+      assert.match(parsed.body, /^## Verdict: Needs Work/);
+      assert.equal(parsed.ledger.findings[0].severity, severity);
+    }
+  }
+});
+
+test('advisories are validated before filtering and cannot overwrite a blocking severity', () => {
+  for (const md of [
+    cleanMd.replace('APPROVE', 'REQUEST_CHANGES'),
+    findingMd.replace('Severity: high', 'Severity: info').replace('Line: 18', 'Line: NaN'),
+    findingMd.replace('Severity: high', 'Severity: high\n- Severity: low'),
+    findingMd.replace('Severity: high', 'Severity: unknown'),
+    findingMd.replace('Finding GROK-001', 'Finding GROK-001 malformed'),
+    findingMd.replace('Severity: high', 'Severity: medium') + '\n# Finding INVALID\n- Severity: high',
+  ]) assert.throws(() => parseFastReviewMarkdown(md, expected, 'R0'));
+});
+
+test('filtering advice preserves standalone reconciliation and explicit confidence is independent of severity', () => {
+  const block = '```json-reconciliation\n{"entries":[]}\n```';
+  const md = findingMd.replace('Severity: high', 'Severity: low') + '\n\n' + block;
+  assert.ok(parseFastReviewMarkdown(md, expected, 'R1').body.includes(block));
+  const lowConfidence = findingMd.replace('Severity: high', 'Severity: high\n- Confidence: low');
+  const parsed = parseFastReviewMarkdown(lowConfidence, expected, 'R2');
+  assert.equal(parsed.event, 'REQUEST_CHANGES');
+  assert.equal(parsed.ledger.findings[0].confidence, 'low');
+});
+
+test('review prompt uses trusted governance policy and requires material evidence when reopening', () => {
+  const prompt = buildPrompt({ expected, context: 'Trusted policy: database changes require R2 and manual merge.', riskTier: 'R2' });
+  for (const term of [/trusted .*policy/i, /trigger/i, /code evidence/i, /material impact/i, /reproduction/i,
+    /causal chain/i, /same root cause/i, /acceptance criteria/i, /new evidence/i]) assert.match(prompt, term);
+  assert.match(prompt, /database changes require R2 and manual merge/);
 });
 
 test('callOpenAICompatible and run() validate ledgers', async () => {

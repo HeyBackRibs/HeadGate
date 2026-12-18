@@ -749,6 +749,7 @@ pub fn run_prepare(github_output: Option<PathBuf>) -> Result<(), String> {
         if !cfg.additional_rules.is_empty() {
             tail.push_str(&format!("\n### Additional Rules\n{}\n", cfg.additional_rules));
         }
+        let before_diff = tail.len();
         tail.push_str("\n### Diff\n\n```diff\n");
         if diff_lines > 4000 {
             for l in diff_patch.lines().take(4000) {
@@ -760,6 +761,16 @@ pub fn run_prepare(github_output: Option<PathBuf>) -> Result<(), String> {
             tail.push_str(&diff_patch);
         }
         tail.push_str("```\n");
+        // The planner runs before test-wiring appends its section. A byte boundary
+        // avoids parsing headings inside the untrusted PR description or patch.
+        write_str(
+            Path::new(&ctx_dir).join("review_scope.json"),
+            &json!({
+                "repository": repo, "pr_number": pr_number, "head_sha": head_sha, "base_sha": base_sha,
+                "files": review_files, "diff_bytes": tail.len() - before_diff
+            })
+            .to_string(),
+        )?;
         OpenOptions::new()
             .create(true)
             .append(true)
