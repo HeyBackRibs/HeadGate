@@ -253,7 +253,7 @@ jobs:
   telemetry:
     name: Telemetry
     needs: [headgate]
-    if: always()
+    if: always() && needs.headgate.result != 'skipped'
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 5
