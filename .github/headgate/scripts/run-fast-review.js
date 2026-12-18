@@ -98,13 +98,18 @@ function parseFastReviewMarkdown(text, expected, riskTier) {
       else if (cur && /^\s{2,}\S/.test(line)) f[cur] = `${f[cur]}\n${line.trim()}`.trim();
     }
     const req = (k) => { if (!f[k] || !f[k].trim()) throw new Error(`fast finding ${id} is missing ${k}`); return f[k].trim(); };
-    const line = Number(req('line'));
-    if (!Number.isInteger(line) || line <= 0) throw new Error(`fast finding ${id} has invalid line ${JSON.stringify(f.line)}`);
+    const lineRaw = req('line').replace(/^L/i, '');
+    const rm = lineRaw.match(/^(\d+)(?:\s*[-–]\s*L?(\d+))?$/);
+    const startLine = rm ? Number(rm[1]) : 0;
+    const endLine = rm && rm[2] ? Number(rm[2]) : startLine;
+    if (!rm || !Number.isInteger(startLine) || startLine <= 0 || !Number.isInteger(endLine) || endLine < startLine) {
+      throw new Error(`fast finding ${id} has invalid line ${JSON.stringify(f.line)}`);
+    }
     const sev = req('severity').toLowerCase();
     if (!VALID_SEVS.has(sev)) throw new Error(`fast finding ${id} has invalid severity ${JSON.stringify(f.severity)}`);
     return {
       id, category: req('category').toLowerCase(), severity: sev, confidence: 'medium', source_detector: 'fast-structured-markdown',
-      location: { path: req('path'), start_line: line, end_line: line }, evidence: `${req('evidence')} Consequence: ${req('consequence')}`,
+      location: { path: req('path'), start_line: startLine, end_line: endLine }, evidence: `${req('evidence')} Consequence: ${req('consequence')}`,
       suggested_fix: req('fix'), suggestion: { applicability: 'non_committable_guidance', state: 'withheld', accepted: null },
       duplicate_group: null, publish_decision: 'summary',
     };
@@ -118,7 +123,7 @@ function parseFastReviewMarkdown(text, expected, riskTier) {
 }
 
 function buildPrompt({ expected, context, riskTier }) {
-  return `Review PR #${expected.prNumber} in ${expected.repository} at ${expected.headSha}.\nRisk tier: ${riskTier || 'unclassified'}.\n\nUse only the review context below. Focus on material correctness, security, concurrency, and missing-test risks. Include prior HeadGate reconciliation when present. Omit low-signal style inventory.\nIf the context carries Behavior-Parity or Sibling-Parity lens sections, answer their questions; lifecycle restructures need runtime tracing, not static reachability.\nNever assert test adequacy unless the Test Wiring section says wired; NOT-wired new tests are a missing_tests finding.\n\nReturn strict structured markdown only (no JSON wrapper or hidden ledger comment).\n\nClean review:\n## Verdict: APPROVE\n\n## Findings\n\nNo findings.\n\nFindings review:\n## Verdict: REQUEST_CHANGES\n\n## Finding FAST-001\n- Path: path/to/file.ext\n- Line: 42\n- Severity: critical|high|medium|low|info\n- Category: correctness|security|concurrency|missing_tests|quality\n- Evidence: ...\n- Consequence: ...\n- Fix: ...\n\nUse ## Verdict: COMMENT only for clean R3 or unclassified governance reviews.\n\nReview context:\n${context}`;
+  return `Review PR #${expected.prNumber} in ${expected.repository} at ${expected.headSha}.\nRisk tier: ${riskTier || 'unclassified'}.\n\nUse only the review context below. Focus on material correctness, security, concurrency, and missing-test risks. Include prior HeadGate reconciliation when present. Omit low-signal style inventory.\nDiff lines are prefixed with L<num> (new/context line) or D<num> (deleted line). Cite the exact numeric Line: <num> (or Line: <start>-<end> within one hunk) so HeadGate pins findings inline on the diff.\nIf the context carries Behavior-Parity or Sibling-Parity lens sections, answer their questions; lifecycle restructures need runtime tracing, not static reachability.\nNever assert test adequacy unless the Test Wiring section says wired; NOT-wired new tests are a missing_tests finding.\n\nReturn strict structured markdown only (no JSON wrapper or hidden ledger comment).\n\nClean review:\n## Verdict: APPROVE\n\n## Findings\n\nNo findings.\n\nFindings review:\n## Verdict: REQUEST_CHANGES\n\n## Finding FAST-001\n- Path: path/to/file.ext\n- Line: 42\n- Severity: critical|high|medium|low|info\n- Category: correctness|security|concurrency|missing_tests|quality\n- Evidence: ...\n- Consequence: ...\n- Fix: ...\n\nUse ## Verdict: COMMENT only for clean R3 or unclassified governance reviews.\n\nReview context:\n${context}`;
 }
 
 async function execRetry({ label, attempt, extract, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = fetch, sleep = sleepDefault, maxRetries = 3 }) {

@@ -82,6 +82,8 @@ pub enum Command {
         body_stdin: bool,
         #[arg(long, default_value_t = false)]
         empty_findings: bool,
+        #[arg(long, default_value_t = false)]
+        no_inline: bool,
     },
     SubmitPreflight,
     EnsureReview {

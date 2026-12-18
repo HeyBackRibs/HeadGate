@@ -6,7 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  resolveProvider, resolveApiKey, callProvider, callXai, callOpenAICompatible, parseFastReviewMarkdown, run,
+  resolveProvider, resolveApiKey, callProvider, callXai, callOpenAICompatible, parseFastReviewMarkdown, buildPrompt, run,
 } = require('./run-fast-review');
 
 const ROOT = path.resolve(__dirname, '../../..');
@@ -62,7 +62,7 @@ test('callXai defaults to store=false, fails closed on truncation, and degrades 
   assert.deepEqual(extractLedger(submitted.body).findings, []);
 });
 
-test('callOpenAICompatible and run() validate ledgers', async () => {
+test('callOpenAICompatible, range lines, and run() validate ledgers', async () => {
   let urlSeen = '';
   await callOpenAICompatible({
     apiKey: 'k', model: 'qwen', prompt: 'R', baseUrl: 'https://llm.internal.example/v1/',
@@ -73,6 +73,12 @@ test('callOpenAICompatible and run() validate ledgers', async () => {
     () => callProvider({ provider: 'openai-compatible', apiKey: 'k', model: 'm', prompt: 'p', sleep: noSleep, fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ finish_reason: 'length' }] }) }) }),
     (err) => err.availability !== true && /finish_reason=length/.test(err.message),
   );
+
+  const rangeMd = findingMd.replace('- Line: 18', '- Line: 42-48');
+  const parsedRange = parseFastReviewMarkdown(rangeMd, expected, 'R2');
+  assert.deepEqual(parsedRange.ledger.findings[0].location, { path: 'internal/client.go', start_line: 42, end_line: 48 });
+  assert.throws(() => parseFastReviewMarkdown(findingMd.replace('- Line: 18', '- Line: 48-42'), expected, 'R2'), /invalid line/);
+  assert.match(buildPrompt({ expected, context: 'L1 +x', riskTier: 'R1' }), /prefixed with L<num>/);
 
   let sub = null;
   const payload = await run({
