@@ -29,7 +29,7 @@ Benchmarked on 2-core 2.30 GHz Linux (10-run median) against the pre-consolidati
 | Behavioral fixture parity (`headgatectl parity --fixtures ...`) | `194.90 ms` | **`3.84 ms`** (`run-fixtures.sh`: `14.00 ms`) | **50.8x faster** |
 | Single-file preflight (`headgatectl preflight --path .../main.rs`) | `77.30 ms` | **`3.17 ms`** (`make demo-preflight`: `9.87 ms`) | **24.4x faster** |
 | 500-file Go preflight (~90.5k LOC clean / ~92.5k LOC func-heavy) | — | **`16.00 ms`** (`11.50 ms` inner) / **`20.63 ms`** (`16.00 ms` inner) | Single-pass bitflags |
-| Tracked codebase size (text, excl. `Cargo.lock`) | `32,954` lines / `161` files | **`9,856` lines** (`111` text files) | **70.1% smaller** |
+| Tracked codebase size (text, excl. `Cargo.lock`) | `32,954` lines / `161` files | **`11,654` lines** (`117` text files) | **64.6% smaller** |
 
 ## Quickstart
 

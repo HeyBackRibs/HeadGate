@@ -321,6 +321,61 @@ fn single_git_diff_stats(
     (patch, stats, hunks)
 }
 
+pub fn annotate_diff_line_numbers(patch: &str) -> String {
+    let mut out = String::with_capacity(patch.len() + patch.lines().count() * 6);
+    let (mut old_ln, mut new_ln, mut in_hunk) = (0u64, 0u64, false);
+    for raw in patch.lines() {
+        if raw.starts_with("@@ ") {
+            old_ln = raw
+                .find('-')
+                .and_then(|i| raw[i + 1..].split([',', ' ']).next())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            new_ln = raw
+                .find('+')
+                .and_then(|i| raw[i + 1..].split([',', ' ']).next())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            in_hunk = old_ln > 0 || new_ln > 0;
+            out.push_str(raw);
+        } else if raw.starts_with("diff --git ")
+            || raw.starts_with("index ")
+            || raw.starts_with("--- ")
+            || raw.starts_with("+++ ")
+            || raw.starts_with("new file ")
+            || raw.starts_with("deleted file ")
+            || raw.starts_with("rename ")
+            || raw.starts_with("Binary files ")
+        {
+            in_hunk = false;
+            out.push_str(raw);
+        } else if in_hunk {
+            if raw.starts_with('\\') {
+                out.push_str(raw);
+            } else if raw.starts_with('+') {
+                out.push_str(&format!("L{new_ln:<4} {raw}"));
+                new_ln += 1;
+            } else if raw.starts_with('-') {
+                out.push_str(&format!("D{old_ln:<4} {raw}"));
+                old_ln += 1;
+            } else if raw.starts_with(' ') || raw.is_empty() {
+                out.push_str(&format!("L{new_ln:<4} {raw}"));
+                old_ln += 1;
+                new_ln += 1;
+            } else {
+                out.push_str(raw);
+            }
+        } else {
+            out.push_str(raw);
+        }
+        out.push('\n');
+    }
+    if !patch.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
 pub fn build_context_from_env(log: bool, fatal_prior: bool, replay: bool) -> Result<bool, String> {
     let pin = prior_input_env().map_err(|e| e.to_string())?;
     if let Err(err) = run_prior_context(&pin) {
@@ -751,14 +806,15 @@ pub fn run_prepare(github_output: Option<PathBuf>) -> Result<(), String> {
         }
         let before_diff = tail.len();
         tail.push_str("\n### Diff\n\n```diff\n");
+        let annotated_diff = annotate_diff_line_numbers(&diff_patch);
         if diff_lines > 4000 {
-            for l in diff_patch.lines().take(4000) {
+            for l in annotated_diff.lines().take(4000) {
                 tail.push_str(l);
                 tail.push('\n');
             }
             tail.push_str(&format!("\n... [TRUNCATED at 4000 of {diff_lines} lines]\n"));
         } else {
-            tail.push_str(&diff_patch);
+            tail.push_str(&annotated_diff);
         }
         tail.push_str("```\n");
         // The planner runs before test-wiring appends its section. A byte boundary
@@ -904,5 +960,30 @@ mod tests {
             (Some(vec!["R0".into(), "R1".into(), "R2".into()]), Some(vec!["R3".into()]))
         );
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+    #[test]
+    fn annotates_diff_hunks_with_right_and_left_line_numbers() {
+        let patch = concat!(
+            "diff --git a/a.go b/a.go\n",
+            "index 111..222 100644\n",
+            "--- a/a.go\n",
+            "+++ b/a.go\n",
+            "@@ -10,3 +10,3 @@ func f() {\n",
+            " \tx := 1\n",
+            "-\told := x\n",
+            "+\tnewV := x\n",
+            "\\ No newline at end of file\n",
+            "@@ -30,1 +30,2 @@ func g() {\n",
+            "+\ty := 2\n",
+            " \treturn\n",
+        );
+        let ann = annotate_diff_line_numbers(patch);
+        assert!(ann.contains("L10    \tx := 1\n"));
+        assert!(ann.contains("D11   -\told := x\n"));
+        assert!(ann.contains("L11   +\tnewV := x\n"));
+        assert!(ann.contains("\\ No newline at end of file\n"));
+        assert!(ann.contains("L30   +\ty := 2\n"));
+        assert!(ann.contains("L31    \treturn\n"));
+        assert!(ann.starts_with("diff --git a/a.go b/a.go\n"));
     }
 }
