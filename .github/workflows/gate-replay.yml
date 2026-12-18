@@ -1,6 +1,5 @@
 name: HeadGate Reusable Gate Replay
-on:
-  workflow_call:
+on: { workflow_call: {} }
 jobs:
   replay:
     name: Replay
@@ -9,28 +8,12 @@ jobs:
     timeout-minutes: 3
     permissions: { contents: read, pull-requests: read, statuses: write }
     steps:
-      - name: Replay Gate Verdict
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      - env: { GH_TOKEN: "${{ github.token }}", REPO: "${{ github.repository }}", PR_NUMBER: "${{ github.event.pull_request.number }}", HEAD_SHA: "${{ github.event.pull_request.head.sha }}", HEAD_REPO: "${{ github.event.pull_request.head.repo.full_name }}" }
         run: |
-          set -euo pipefail
-          [ "$HEAD_REPO" != "$REPO" ] && { echo "::notice::HeadGate gate replay: fork head $HEAD_REPO; skipping."; exit 0; }
-          has_gate() { [ "$(gh api "repos/$REPO/commits/$HEAD_SHA/status" --jq '[.statuses[]|select(.context=="headgate/gate")]|length')" != "0" ]; }
-          has_gate && { echo "::notice::HeadGate gate replay: $HEAD_SHA already carries headgate/gate."; exit 0; }
-          src_sha=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews" --slurp | jq -r 'flatten|map(select(.user.login=="headgate-code-reviewer[bot]"))|sort_by(.submitted_at)|last|.commit_id//empty')
-          [ -z "$src_sha" ] && exit 0
-          st=$(gh api "repos/$REPO/commits/$src_sha/status" --jq '[.statuses[]|select(.context=="headgate/gate")]|first//empty')
-          [ -z "$st" ] && exit 0
-          state=$(echo "$st" | jq -r '.state'); desc=$(echo "$st" | jq -r '.description // ""')
-          [[ "$state" =~ ^(success|failure)$ ]] && [ "$desc" != "Human approved" ] && [[ "$desc" != "[replay:"* ]] || exit 0
-          am=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest')
-          [ "$am" != "null" ] && [ -n "$am" ] && [ "$state" = "success" ] && exit 0
-          has_gate && exit 0
-          desc="[replay:${src_sha:0:7}] $desc"; [ "${#desc}" -gt 140 ] && desc="${desc:0:137}..."
-          jq -n --arg s "$state" --arg d "$desc" '{state:$s,context:"headgate/gate",description:$d}' \
-            | gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" --input - --silent
-          echo "::notice::HeadGate gate replay: copied $state from $src_sha onto $HEAD_SHA."
+          set -euo pipefail; [ "$HEAD_REPO" != "$REPO" ] && exit 0
+          has_gate() { [ "$(gh api "repos/$REPO/commits/$HEAD_SHA/status" --jq '[.statuses[]|select(.context=="headgate/gate")]|length')" != "0" ]; }; has_gate && exit 0
+          src_sha=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews" --slurp | jq -r 'flatten|map(select(.user.login=="headgate-code-reviewer[bot]"))|sort_by(.submitted_at)|last|.commit_id//empty'); [ -n "$src_sha" ] || exit 0
+          st=$(gh api "repos/$REPO/commits/$src_sha/status" --jq '[.statuses[]|select(.context=="headgate/gate")]|first//empty'); [ -n "$st" ] || exit 0
+          state=$(echo "$st" | jq -r '.state'); desc=$(echo "$st" | jq -r '.description // ""'); [[ "$state" =~ ^(success|failure)$ ]] && [ "$desc" != "Human approved" ] && [[ "$desc" != "[replay:"* ]] || exit 0
+          am=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest'); [ "$am" != "null" ] && [ -n "$am" ] && [ "$state" = "success" ] && exit 0; has_gate && exit 0
+          desc="[replay:${src_sha:0:7}] $desc"; [ "${#desc}" -gt 140 ] && desc="${desc:0:137}..."; jq -n --arg s "$state" --arg d "$desc" '{state:$s,context:"headgate/gate",description:$d}' | gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" --input - --silent

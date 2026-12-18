@@ -1,8 +1,1 @@
-{
-  "id": "payment-promotion-r2",
-  "covers_branch": "payment_promotion_floor",
-  "changed_files": ["internal/domain/payment_settlement.go"],
-  "diff_lines": 120,
-  "expected_risk_tier": "R2",
-  "expected_security_count": 1
-}
+{"id":"payment-promotion-r2","covers_branch":"payment_promotion_floor","changed_files":["internal/domain/payment_settlement.go"],"diff_lines":120,"expected_risk_tier":"R2","expected_security_count":1}

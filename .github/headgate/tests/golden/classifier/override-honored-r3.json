@@ -1,9 +1,1 @@
-{
-  "id": "override-honored-r3",
-  "covers_branch": "risk_override_honored",
-  "changed_files": ["internal/util/strings.go"],
-  "diff_lines": 50,
-  "risk_override": "risk-override:R3",
-  "expected_risk_tier": "R3",
-  "expected_security_count": 0
-}
+{"id":"override-honored-r3","covers_branch":"risk_override_honored","changed_files":["internal/util/strings.go"],"diff_lines":50,"risk_override":"risk-override:R3","expected_risk_tier":"R3","expected_security_count":0}

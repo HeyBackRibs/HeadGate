@@ -1,9 +1,4 @@
 name: HeadGate Gate
-on:
-  pull_request_review: { types: [submitted] }
+on: { pull_request_review: { types: [submitted] } }
 jobs:
-  human-gate:
-    name: Gate
-    uses: HeyBackRibs/headgate/.github/workflows/human-gate.yml@main
-    permissions: { contents: read, pull-requests: write, statuses: write }
-    secrets: inherit
+  human-gate: { name: Gate, uses: HeyBackRibs/headgate/.github/workflows/human-gate.yml@main, permissions: { contents: read, pull-requests: write, statuses: write }, secrets: inherit }

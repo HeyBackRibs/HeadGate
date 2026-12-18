@@ -1,8 +1,1 @@
-{
-  "id": "governance-force-r3",
-  "covers_branch": "governance_force",
-  "changed_files": [".github/workflows/ci.yml"],
-  "diff_lines": 40,
-  "expected_risk_tier": "R3",
-  "expected_security_count": 0
-}
+{"id":"governance-force-r3","covers_branch":"governance_force","changed_files":[".github/workflows/ci.yml"],"diff_lines":40,"expected_risk_tier":"R3","expected_security_count":0}

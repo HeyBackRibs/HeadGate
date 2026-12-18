@@ -1,15 +1,6 @@
-# `headgatectl` Rust Control Plane
+# `headgatectl` Runtime & Prebuilt Binaries
 
-[`tools/headgatectl`](../tools/headgatectl) compiles to a standalone binary (`tools/headgatectl/target/release/headgatectl`) with three crates (`clap`, `serde`, `serde_json`), and [`.github/actions/headgate-runtime/action.yml`](../.github/actions/headgate-runtime/action.yml) fetches SHA256-verified static Linux release binaries (`x86_64` / `aarch64`) with automatic `cargo build --release` fallback.
-
-| Area | Modules / Targets | Purpose |
-| :--- | :--- | :--- |
-| Policy & Context | `prepare.rs`, `budget.rs`, `classify.rs`, `commands.rs` | Base `.headgate.yml` loading, `R0–R3` classification, budget/context assembly |
-| Preflight & Parity | `preflight.rs`, `preflight_rules.rs`, `parity.rs` | 21-rule parallel Go scanner and golden fixture parity verifier |
-| Gate, Guard & Ledger | `evaluate_gate.rs`, `workflow.rs`, `review_ops.rs`, `ledger.rs`, `finding_registry.rs`, `reconcile.rs` | Fail-closed gate evaluation, `gh` command guard, base64 ledgers, reconciliation |
-| Local Review & Audit | `review_ops.rs` (`review`, `gh-guard`, `submit-review`), `runtime_deps.rs` | Local diff/preflight runner and `RUNTIME_FILES` workflow dependency guard |
-
-## CLI Subcommands & `Makefile` Targets
-- **Subcommands:** `prepare`, `budget-plan`, `gate apply`, `preflight`, `build-context`, `evaluate-gate`, `cleanup-stale-reviews`, `reconcile`, `check-runtime-deps`, `parity`, `gh-guard`, `submit-review`, `submit-preflight`, `ensure-review`, `ledger`, `recover-review`, `record-security-pass`, `prepare-git-refs`, `test-wiring`, `review`.
-- **`Makefile`:** `headgatectl-build`, `headgatectl-fmt`, `headgatectl-lint`, `headgatectl-test`, `headgatectl-parity`, `headgatectl-check`, `test-js`, `test-guard`, `test`, `test-all`, `bench`, `demo-preflight`, `demo-review`.
-- **Feedback Re-Review & Protection:** [`.github/workflows/headgate-feedback.yml`](../.github/workflows/headgate-feedback.yml) delegates to reusable feedback workflows enforcing max rounds, debounce windows, `reconcile`, and `evaluate-gate` branch protection checks.
+`tools/headgatectl` compiles with **`serde_json` only** (11 lockfile packages, `opt-level = 2`, `strip = true`, Rust 2021) into a static Linux musl binary (`x86_64` and `aarch64`) published via `.github/workflows/release.yml` with `SHA256SUMS.txt`.
+- **Action bootstrap:** `.github/actions/headgate-runtime/action.yml` downloads and SHA256-verifies the matching release tarball before falling back to `cargo build --release --locked`.
+- **15 active subcommands:** `prepare`, `budget-plan`, `gate apply`, `preflight`, `build-context`, `evaluate-gate`, `reconcile`, `check-runtime-deps`, `parity`, `gh-guard`, `submit-review`, `submit-preflight`, `prepare-git-refs`, `review`, `finalize`.
+- **Single-pass Go preflight:** `preflight.rs` runs all 21 Go rules across threads with a 256-byte LUT, `Cow` slices, and a reusable 64KB file buffer.

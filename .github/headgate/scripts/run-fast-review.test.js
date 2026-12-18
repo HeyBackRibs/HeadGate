@@ -1,172 +1,73 @@
 #!/usr/bin/env node
 'use strict';
-
-const fs = require('node:fs');
-const path = require('node:path');
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {
-  resolveProvider, resolveApiKey, callProvider, callXai, callOpenAICompatible, parseFastReviewMarkdown, buildPrompt, run,
-} = require('./run-fast-review');
-
-const ROOT = path.resolve(__dirname, '../../..');
-const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
-const expected = { repository: 'example-org/payments-service', prNumber: 77, headSha: 'deadbeef1234' };
-const cleanMd = '## Verdict: APPROVE\n\n## Findings\n\nNo findings.';
+const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), test = require('node:test'), assert = require('node:assert/strict');
+const { resolveProvider, resolveApiKey, callProvider, callXai, callOpenAICompatible, parseFastReviewMarkdown, buildPrompt, run, fastReconciliation } = require('./run-fast-review');
+const ROOT = path.resolve(__dirname, '../../..'), read = rel => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+const expected = { repository: 'example-org/payments-service', prNumber: 77, headSha: 'deadbeef1234' }, noSleep = async () => {}, cleanMd = '## Verdict: APPROVE\n\n## Findings\n\nNo findings.';
 const findingMd = '## Verdict: REQUEST_CHANGES\n\n## Finding GROK-001\n- Path: internal/client.go\n- Line: 18\n- Severity: high\n- Category: reliability\n- Evidence: Uses &http.Client{} without a timeout.\n- Consequence: Slow upstream sockets exhaust worker goroutines.\n- Fix: Configure Timeout: 10 * time.Second on http.Client.';
-const noSleep = async () => {};
-const extractLedger = (body) => {
-  const m = body.match(/<!-- headgate-findings-ledger:base64:([A-Za-z0-9+/=]+) -->/);
-  return m ? JSON.parse(Buffer.from(m[1], 'base64').toString('utf8')) : null;
-};
-
+const extractLedger = body => (m => m ? JSON.parse(Buffer.from(m[1], 'base64').toString('utf8')) : null)(body.match(/<!-- headgate-findings-ledger:base64:([A-Za-z0-9+/=]+) -->/));
 test('resolveProvider and resolveApiKey enforce provider order and fail closed', () => {
-  assert.equal(resolveProvider({ provider: 'xAI' }, {}), 'xai');
-  assert.equal(resolveProvider({}, { HEADGATE_PROVIDER: 'openai-compatible' }), 'openai-compatible');
-  assert.equal(resolveProvider({ model: 'grok-4.7' }, {}), 'xai');
-  assert.equal(resolveProvider({}, { HEADGATE_MODEL: 'claude-sonnet-4-6' }), 'anthropic');
-  assert.equal(resolveProvider({}, { XAI_API_KEY: 'x' }), 'xai');
-  assert.equal(resolveProvider({}, { OPENAI_API_KEY: 'o' }), 'openai-compatible');
-  assert.throws(() => resolveProvider({ provider: 'bogus' }, {}), /Unsupported provider/);
-  assert.equal(resolveApiKey('xai', {}, { HEADGATE_XAI_API_KEY: 'k' }), 'k');
-  assert.throws(() => resolveApiKey('xai', {}, {}), /XAI_API_KEY/);
-  assert.throws(() => resolveApiKey('openai-compatible', {}, {}), /OPENAI_API_KEY/);
+  assert.ok(resolveProvider({ provider: 'xAI' }, {}) === 'xai' && resolveProvider({}, { HEADGATE_PROVIDER: 'openai-compatible' }) === 'openai-compatible' && resolveProvider({ model: 'grok-4.7' }, {}) === 'xai' && resolveProvider({}, { HEADGATE_MODEL: 'claude-sonnet-4-6' }) === 'anthropic' && resolveProvider({}, { XAI_API_KEY: 'x' }) === 'xai' && resolveProvider({}, { OPENAI_API_KEY: 'o' }) === 'openai-compatible');
+  assert.throws(() => resolveProvider({ provider: 'bogus' }, {}), /Unsupported provider/); assert.equal(resolveApiKey('xai', {}, { HEADGATE_XAI_API_KEY: 'k' }), 'k');
+  assert.throws(() => resolveApiKey('xai', {}, {}), /XAI_API_KEY/); assert.throws(() => resolveApiKey('openai-compatible', {}, {}), /OPENAI_API_KEY/);
 });
-
-test('callXai defaults to store=false, fails closed on truncation, and submits no review after 429 retries', async () => {
-  let sent = null;
-  const text = await callXai({
-    apiKey: 'k', model: 'grok-4.7', prompt: 'Diff', env: {},
-    fetchImpl: async (url, init) => {
-      sent = { url, hdr: init.headers.Authorization, body: JSON.parse(init.body) };
-      return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ status: 'completed', output: [{ content: [{ type: 'output_text', text: cleanMd }] }] }) };
-    },
-  });
-  assert.equal(sent.url, 'https://api.x.ai/v1/responses');
-  assert.equal(sent.body.store, false);
-  assert.match(text, /## Verdict: APPROVE/);
-
-  await assert.rejects(
-    () => callXai({ apiKey: 'k', model: 'grok-4.3', prompt: 'p', sleep: noSleep, env: {}, fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }) }) }),
-    (err) => err.availability !== true && /truncated/i.test(err.message),
-  );
-
-  let calls = 0; let submitted = null;
-  await assert.rejects(run({
-    provider: 'xai', expected, context: 'diff', env: { XAI_API_KEY: 'k', RISK_TIER: 'R2' }, sleep: noSleep,
-    fetchImpl: async () => { calls += 1; return { ok: false, status: 429, headers: { get: () => null }, text: async () => 'limit' }; },
-    submitReview: (_r, _p, payload) => { submitted = payload; },
-  }), (err) => err.availability === true);
-  assert.equal(calls, 4);
-  assert.equal(submitted, null);
-});
-
-test('advice follows the same tier policy in visible findings, the ledger and the verdict', () => {
-  const section = findingMd.slice(findingMd.indexOf('## Finding'));
-  const advice = ['medium', 'low', 'info'].map((severity) =>
-    section.replace('GROK-001', severity).replace('Severity: high', 'Severity: ' + severity));
-  const reconciliation = '## Prior Findings Reconciliation\n\nRetain prior decisions.';
-  const md = ['## Verdict: REQUEST_CHANGES', ...advice, reconciliation].join('\n\n');
-  for (const [tier, ids, event] of [
-    ['R0', [], 'APPROVE'], ['R1', ['medium'], 'APPROVE'], ['R2', ['medium', 'low'], 'APPROVE'],
-    ['R3', ['medium', 'low'], 'COMMENT'], ['unclassified', ['medium', 'low'], 'COMMENT'],
-  ]) {
-    const parsed = parseFastReviewMarkdown(md, expected, tier);
-    assert.equal(parsed.event, event);
-    assert.deepEqual([...parsed.body.matchAll(/^## Finding (\w+)/gm)].map((m) => m[1]), ids);
-    assert.deepEqual(extractLedger(parsed.body).findings.map((f) => f.id), ids);
-    assert.ok(parsed.body.includes(reconciliation));
-    assert.ok(parsed.body.startsWith(event === 'APPROVE' ? '## Verdict: Ship It' : '## Verdict: Human Review Required'));
-  }
-});
-
-test('mixed severity preserves the high impact of FAST-003 beside advisory parser edge cases', () => {
-  const blocker = findingMd.replace('GROK-001', 'FAST-003').replace('internal/client.go', 'src/parser.js')
-    .replace('Uses &http.Client{} without a timeout.', 'One resolution matches two distinct records.')
-    .replace('Slow upstream sockets exhaust worker goroutines.', 'The unresolved blocker closes automatically.')
-    .replace('Configure Timeout: 10 * time.Second on http.Client.', 'Require one exact reference per claim.');
-  const advisory = blocker.slice(blocker.indexOf('## Finding')).replace('FAST-003', 'FAST-002')
-    .replace('Severity: high', 'Severity: medium').replace('One resolution matches two distinct records.', 'Paths differ only in leading spaces.');
-  for (const tier of ['R0', 'R1', 'R2', 'R3', 'unclassified']) {
-    for (const severity of ['critical', 'high']) {
-      const md = blocker.replace('REQUEST_CHANGES', 'APPROVE').replace('Severity: high', 'Severity: ' + severity);
-      const parsed = parseFastReviewMarkdown(md + '\n\n' + advisory, expected, tier);
-      assert.equal(parsed.event, 'REQUEST_CHANGES');
-      assert.match(parsed.body, /^## Verdict: Needs Work/);
-      assert.equal(parsed.ledger.findings[0].severity, severity);
-    }
-  }
-});
-
-test('advisories are validated before filtering and cannot overwrite a blocking severity', () => {
-  for (const md of [
-    cleanMd.replace('APPROVE', 'REQUEST_CHANGES'),
-    findingMd.replace('Severity: high', 'Severity: info').replace('Line: 18', 'Line: NaN'),
-    findingMd.replace('Severity: high', 'Severity: high\n- Severity: low'),
-    findingMd.replace('Severity: high', 'Severity: unknown'),
-    findingMd.replace('Finding GROK-001', 'Finding GROK-001 malformed'),
-    findingMd.replace('Severity: high', 'Severity: medium') + '\n# Finding INVALID\n- Severity: high',
-  ]) assert.throws(() => parseFastReviewMarkdown(md, expected, 'R0'));
-});
-
-test('filtering advice preserves standalone reconciliation and explicit confidence is independent of severity', () => {
-  const block = '```json-reconciliation\n{"entries":[]}\n```';
-  const md = findingMd.replace('Severity: high', 'Severity: low') + '\n\n' + block;
-  assert.ok(parseFastReviewMarkdown(md, expected, 'R1').body.includes(block));
-  const lowConfidence = findingMd.replace('Severity: high', 'Severity: high\n- Confidence: low');
-  const parsed = parseFastReviewMarkdown(lowConfidence, expected, 'R2');
-  assert.equal(parsed.event, 'REQUEST_CHANGES');
-  assert.equal(parsed.ledger.findings[0].confidence, 'low');
-});
-
-test('review prompt uses trusted governance policy and requires material evidence when reopening', () => {
-  const prompt = buildPrompt({ expected, context: 'Trusted policy: database changes require R2 and manual merge.', riskTier: 'R2' });
-  for (const term of [/trusted .*policy/i, /trigger/i, /code evidence/i, /material impact/i, /reproduction/i,
-    /causal chain/i, /same root cause/i, /acceptance criteria/i, /new evidence/i]) assert.match(prompt, term);
-  assert.match(prompt, /database changes require R2 and manual merge/);
-});
-
-test('callOpenAICompatible, range lines, and run() validate ledgers', async () => {
-  let urlSeen = '';
-  await callOpenAICompatible({
-    apiKey: 'k', model: 'qwen', prompt: 'R', baseUrl: 'https://llm.internal.example/v1/',
-    fetchImpl: async (u) => { urlSeen = u; return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: cleanMd } }] }) }; },
-  });
+test('callXai, callOpenAICompatible, 429 retries, truncation, range lines, and run() ledger validation', async () => {
+  let sent = null, calls = 0, submitted = null, urlSeen = '', sub = null;
+  const text = await callXai({ apiKey: 'k', model: 'grok-4.7', prompt: 'Diff', env: {}, fetchImpl: async (u, init) => { sent = { url: u, body: JSON.parse(init.body) }; return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ status: 'completed', output: [{ content: [{ type: 'output_text', text: cleanMd }] }] }) }; } });
+  assert.ok(sent.url === 'https://api.x.ai/v1/responses' && sent.body.store === false && /## Verdict: APPROVE/.test(text));
+  await assert.rejects(() => callXai({ apiKey: 'k', model: 'grok-4.3', prompt: 'p', sleep: noSleep, env: {}, fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }) }) }), err => err.availability !== true && /truncated/i.test(err.message));
+  await assert.rejects(run({ provider: 'xai', expected, context: 'diff', env: { XAI_API_KEY: 'k', RISK_TIER: 'R2' }, sleep: noSleep, fetchImpl: async () => { calls++; return { ok: false, status: 429, headers: { get: () => null }, text: async () => 'limit' }; }, submitReview: (_r, _p, p) => { submitted = p; } }), err => err.availability === true);
+  assert.ok(calls === 4 && submitted === null);
+  await callOpenAICompatible({ apiKey: 'k', model: 'qwen', prompt: 'R', baseUrl: 'https://llm.internal.example/v1/', fetchImpl: async u => { urlSeen = u; return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: cleanMd } }] }) }; } });
   assert.equal(urlSeen, 'https://llm.internal.example/v1/chat/completions');
-  await assert.rejects(
-    () => callProvider({ provider: 'openai-compatible', apiKey: 'k', model: 'm', prompt: 'p', sleep: noSleep, fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ finish_reason: 'length' }] }) }) }),
-    (err) => err.availability !== true && /finish_reason=length/.test(err.message),
-  );
-
-  const rangeMd = findingMd.replace('- Line: 18', '- Line: 42-48');
-  const parsedRange = parseFastReviewMarkdown(rangeMd, expected, 'R2');
-  assert.deepEqual(parsedRange.ledger.findings[0].location, { path: 'internal/client.go', start_line: 42, end_line: 48 });
+  await assert.rejects(() => callProvider({ provider: 'openai-compatible', apiKey: 'k', model: 'm', prompt: 'p', sleep: noSleep, fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ finish_reason: 'length' }] }) }) }), err => err.availability !== true && /finish_reason=length/.test(err.message));
+  assert.deepEqual(parseFastReviewMarkdown(findingMd.replace('- Line: 18', '- Line: 42-48'), expected, 'R2').ledger.findings[0].location, { path: 'internal/client.go', start_line: 42, end_line: 48 });
   assert.throws(() => parseFastReviewMarkdown(findingMd.replace('- Line: 18', '- Line: 48-42'), expected, 'R2'), /invalid line/);
-  assert.match(buildPrompt({ expected, context: 'L1 +x', riskTier: 'R1' }), /prefixed with L<num>/);
-
-  let sub = null;
-  const payload = await run({
-    expected, context: 'diff', env: { HEADGATE_PROVIDER: 'xai', HEADGATE_MODEL: 'grok-4.3', XAI_API_KEY: 'k', RISK_TIER: 'R2' },
-    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ status: 'completed', output_text: findingMd }) }),
-    submitReview: (_r, _p, p) => { sub = p; },
-  });
-  assert.equal(payload.event, 'REQUEST_CHANGES');
-  assert.equal(parseFastReviewMarkdown(findingMd, expected, 'R2').ledger.findings[0].id, 'GROK-001');
-  assert.equal(extractLedger(sub.body).findings.length, 1);
+  const payload = await run({ expected, context: 'diff', env: { HEADGATE_PROVIDER: 'xai', HEADGATE_MODEL: 'grok-4.3', XAI_API_KEY: 'k', RISK_TIER: 'R2' }, fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ status: 'completed', output_text: findingMd }) }), submitReview: (_r, _p, p) => { sub = p; } });
+  assert.ok(payload.event === 'REQUEST_CHANGES' && parseFastReviewMarkdown(findingMd, expected, 'R2').ledger.findings[0].id === 'GROK-001' && extractLedger(sub.body).findings.length === 1);
 });
-
-test('coverage lenses and org conventions prompt surfaces remain wired', () => {
-  const common = read('.github/headgate/prompts/common.md');
-  assert.match(common, /static reachability is not\s+sufficient/);
-  assert.match(common, /Never assert test adequacy/);
-  assert.match(read('.github/headgate/prompts/standard.md'), /Coverage Lenses/);
-  const deep = read('.github/headgate/prompts/deep.md');
-  for (const term of [/Behavior parity/, /Sibling parity/, /Test wiring/]) assert.match(deep, term);
-  assert.match(read('.github/headgate/.claude/rules/impact-chain.md'), /lifecycle restructures/);
-  const fast = read('.github/headgate/scripts/run-fast-review.js');
-  assert.match(fast, /Behavior-Parity or Sibling-Parity lens sections/);
-  assert.match(fast, /Never assert test adequacy/);
-  const proto = read('.github/headgate/.claude/rules/review-protocol.md');
-  assert.match(proto, /## Org Conventions \(every round, every route\)/);
-  assert.match(proto, /additional_rules/);
+test('tier advice policy, mixed severity blocker, validation guards, standalone reconciliation, and confidence', () => {
+  const sec = findingMd.slice(findingMd.indexOf('## Finding')), recon = '## Prior Findings Reconciliation\n\nRetain prior decisions.', md = ['## Verdict: REQUEST_CHANGES', ...['medium', 'low', 'info'].map(s => sec.replace('GROK-001', s).replace('Severity: high', 'Severity: ' + s)), recon].join('\n\n');
+  for (const [tier, ids, event] of [['R0', [], 'APPROVE'], ['R1', ['medium'], 'APPROVE'], ['R2', ['medium', 'low'], 'APPROVE'], ['R3', ['medium', 'low'], 'COMMENT'], ['unclassified', ['medium', 'low'], 'COMMENT']]) {
+    const p = parseFastReviewMarkdown(md, expected, tier); assert.ok(p.event === event && p.body.includes(recon) && p.body.startsWith(event === 'APPROVE' ? '## Verdict: Ship It' : '## Verdict: Human Review Required')); assert.deepEqual([...p.body.matchAll(/^## Finding (\w+)/gm)].map(m => m[1]), ids); assert.deepEqual(extractLedger(p.body).findings.map(f => f.id), ids);
+  }
+  const blocker = findingMd.replace('GROK-001', 'FAST-003').replace('internal/client.go', 'src/parser.js').replace('Uses &http.Client{} without a timeout.', 'One resolution matches two distinct records.').replace('Slow upstream sockets exhaust worker goroutines.', 'The unresolved blocker closes automatically.').replace('Configure Timeout: 10 * time.Second on http.Client.', 'Require one exact reference per claim.');
+  const adv = blocker.slice(blocker.indexOf('## Finding')).replace('FAST-003', 'FAST-002').replace('Severity: high', 'Severity: medium');
+  for (const tier of ['R0', 'R1', 'R2', 'R3', 'unclassified']) for (const sev of ['critical', 'high']) { const p = parseFastReviewMarkdown(blocker.replace('REQUEST_CHANGES', 'APPROVE').replace('Severity: high', 'Severity: ' + sev) + '\n\n' + adv, expected, tier); assert.ok(p.event === 'REQUEST_CHANGES' && /^## Verdict: Needs Work/.test(p.body) && p.ledger.findings[0].severity === sev); }
+  for (const bad of [cleanMd.replace('APPROVE', 'REQUEST_CHANGES'), findingMd.replace('Severity: high', 'Severity: info').replace('Line: 18', 'Line: NaN'), findingMd.replace('Severity: high', 'Severity: high\n- Severity: low'), findingMd.replace('Severity: high', 'Severity: unknown'), findingMd.replace('Finding GROK-001', 'Finding GROK-001 malformed'), findingMd.replace('Severity: high', 'Severity: medium') + '\n# Finding INVALID\n- Severity: high']) assert.throws(() => parseFastReviewMarkdown(bad, expected, 'R0'));
+  const block = '```json-reconciliation\n{"entries":[]}\n```', lowC = parseFastReviewMarkdown(findingMd.replace('Severity: high', 'Severity: high\n- Confidence: low'), expected, 'R2');
+  assert.ok(parseFastReviewMarkdown(findingMd.replace('Severity: high', 'Severity: low') + '\n\n' + block, expected, 'R1').body.includes(block) && lowC.event === 'REQUEST_CHANGES' && lowC.ledger.findings[0].confidence === 'low');
+});
+test('prompt terms, coverage lenses, and org conventions surfaces remain wired', () => {
+  const prompt = buildPrompt({ expected, context: 'Trusted policy: database changes require R2 and manual merge.', riskTier: 'R2' });
+  for (const term of [/trusted .*policy/i, /trigger/i, /code evidence/i, /material impact/i, /reproduction/i, /causal chain/i, /same root cause/i, /acceptance criteria/i, /new evidence/i]) assert.match(prompt, term);
+  assert.ok(/database changes require R2 and manual merge/.test(prompt) && /prefixed with L<num>/.test(buildPrompt({ expected, context: 'L1 +x', riskTier: 'R1' })));
+  const common = read('.github/headgate/prompts/common.md'), deep = read('.github/headgate/prompts/deep.md'), fast = read('.github/headgate/scripts/run-fast-review.js'), proto = read('.github/headgate/.claude/rules/review-protocol.md');
+  assert.ok(/static reachability is not\s+sufficient/.test(common) && /Never assert test adequacy/.test(common) && /Coverage Lenses/.test(read('.github/headgate/prompts/standard.md')) && /Behavior parity/.test(deep) && /Sibling parity/.test(deep) && /Test wiring/.test(deep) && /lifecycle restructures/.test(read('.github/headgate/.claude/rules/impact-chain.md')) && /Behavior-Parity or Sibling-Parity lens sections/.test(fast) && /Never assert test adequacy/.test(fast) && /## Org Conventions \(every round, every route\)/.test(proto) && /additional_rules/.test(proto));
+});
+const recExp = { repository: 'example-org/sample-app', prNumber: 42, headSha: 'a'.repeat(40) }, recEntry = { ids: ['FAST-003'], path: 'src/parser.js', line: 22, active: true, severity: 'high' };
+const claims = (...rows) => '\n\n## Reconciliation\n' + rows.map(r => JSON.stringify(r)).join('\n'), resolved = ['FAST-003', 'RESOLVED', 'Each claim now matches exactly one ref.'], parseRec = (s = '') => parseFastReviewMarkdown(cleanMd + s, recExp, 'R2');
+const getRec = res => { const b = [...res.body.matchAll(/```json-reconciliation\n(.+)\n```/g)]; assert.ok(b.length === 1 && res.body.match(/headgate-findings-ledger:/g).length === 1); return JSON.parse(b[0][1]); };
+function recSetup(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'headgate-fast-recon-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true })); const wr = (n, d) => fs.writeFileSync(path.join(dir, n + '.json'), JSON.stringify(d));
+  return Object.assign(({ entries = [recEntry], plan = {}, prior = {}, registry = {} } = {}) => { wr('review_plan', { repository: recExp.repository, head_sha: recExp.headSha, pr_number: recExp.prNumber, phase: 'verify', round: 2, decisions: [], ...plan }); wr('prior_headgate_context', { prior_review_context: { owner: 'example-org', repo: 'sample-app', number: recExp.prNumber, head_sha: recExp.headSha, reconciliation_failed: false, findings: [], ...prior } }); wr('headgate_finding_registry', { schema_version: 1, status: 'ok', head_sha: recExp.headSha, truncated: false, unreadable: [], unreadable_overflow: 0, counts: { entries: entries.length, unreadable: 0 }, entries, ...registry }); return fastReconciliation({ HEADGATE_CONTEXT_DIR: dir }, recExp); }, { dir });
+}
+test('fastReconciliation run(), scoped blockers, threads, staleness, disambiguation, and decisions', async t => {
+  const prep = recSetup(t); prep(); let submitted;
+  await run({ provider: 'xai', expected: recExp, context: 'diff', env: { HEADGATE_CONTEXT_DIR: prep.dir, RISK_TIER: 'R2', XAI_API_KEY: 'test' }, fetchImpl: async (_u, init) => { assert.match(JSON.parse(init.body).input[1].content, /FAST-003/); return { ok: true, text: async () => JSON.stringify({ output_text: cleanMd + claims(resolved) }) }; }, submitReview: (_r, _p, p) => { assert.equal(submitted, undefined); submitted = p; } });
+  assert.ok(submitted.event === 'APPROVE' && getRec(submitted).entries[0].status === 'RESOLVED'); assert.deepEqual(getRec(prep({ entries: [] }).apply(parseRec())), { pr: 42, head_sha: recExp.headSha, reconciliation_failed: false, entries: [] });
+  for (const sev of ['high', 'critical', 'unknown']) { const rec = prep({ entries: [{ ...recEntry, severity: sev }] }), open = rec.apply(parseRec()); assert.ok(rec.prompt.includes('FAST-003') && open.event === 'REQUEST_CHANGES' && /^## Verdict: Needs Work/.test(open.body) && getRec(open).entries[0].blocks_automation); }
+  const done = prep().apply(parseRec(claims(resolved))); assert.ok(done.event === 'APPROVE' && /Each claim now matches/.test(done.body)); assert.deepEqual(getRec(done).entries[0], { prior_finding_ref: 'FAST-003', status: 'RESOLVED', blocks_automation: false, automation_eligible: false, thread_id: null });
+  const med = [{ ...recEntry, severity: 'medium' }], thr = { source: 'thread', thread_id: 'PRRT_1', is_resolved: false, summary: 'Pending' }, tRec = prep({ entries: med, prior: { findings: [thr] } }), tChk = tRec.apply(parseRec(claims(['thread:PRRT_1', 'RESOLVED', 'Bounds check added at line 17.'])));
+  assert.ok(prep({ entries: med }).apply(parseRec(claims(['FAST-003', 'STILL OPEN', 'Optional variant remains.']))).event === 'APPROVE' && tRec.apply(parseRec()).event === 'REQUEST_CHANGES' && tChk.event === 'APPROVE' && getRec(tChk).entries.every(e => !e.automation_eligible && e.thread_id === null));
+  assert.throws(() => fastReconciliation({}, recExp));
+  for (const bad of [{ plan: { head_sha: 'other' } }, { prior: { reconciliation_failed: true } }, { prior: { number: 30 } }, { registry: { truncated: true } }, { registry: { counts: { entries: 2 } } }, { entries: [recEntry, { ...recEntry, active: false }] }, { entries: [{ ...recEntry, ids: [] }] }]) assert.throws(() => prep(bad));
+  const rec = prep(); for (const s of [claims(resolved, resolved), claims(['FAST-004', 'RESOLVED', 'Fixed']), claims(['FAST-003', 'RESOLVED', '']), claims(['FAST-003', 'RESOLVED', 'STILL OPEN']), claims(['FAST-003', 'BY_DESIGN', 'No authorization']), claims(['FAST-003', 'RESOLVED', '```json-reconciliation']).replaceAll('`', '\\u0060'), claims(resolved) + '\nMore text', '\n```\n' + claims(resolved) + '\n```', '\n```json-reconciliation\n{}\n```', claims(resolved) + claims(resolved)]) assert.throws(() => rec.apply(parseRec(s)));
+  const e1 = { ...recEntry, path: 'a.js', line: 10, first_seen_round: 1 }, e2 = { ...recEntry, path: 'b.js', line: 11, first_seen_round: 2 }, dRec = prep({ entries: [e1, e2], plan: { decisions: [{ id: 'FAST-003', path: 'a.js', line: 10, status: 'BY_DESIGN', comment_id: 105 }] } }), a = ['FAST-003 (a.js:10, r1)', 'RESOLVED', 'First site corrected.'], b = ['FAST-003 (b.js:11, r2)', 'RESOLVED', 'Second site corrected.'];
+  assert.ok(dRec.prompt.includes(a[0]) && dRec.prompt.includes(b[0]) && dRec.apply(parseRec(claims(a, b))).event === 'APPROVE'); assert.throws(() => dRec.apply(parseRec(claims(resolved))), /ambiguous/); assert.throws(() => prep({ entries: [e1, e1] }), /Ambiguous/);
+  const one = dRec.apply(parseRec(claims(a))); assert.ok(one.event === 'REQUEST_CHANGES'); assert.deepEqual(getRec(one).entries.map(e => [e.prior_finding_ref, e.blocks_automation]), [[a[0], false], [b[0], true]]);
+  const grp = prep({ entries: [{ ...e1, ids: ['FAST-003', 'FAST-009'] }] }); assert.throws(() => grp.apply(parseRec(claims(resolved))), /ambiguous/); assert.equal(grp.apply(parseRec(claims(['FAST-003, FAST-009', 'RESOLVED', 'Both fixed.']))).event, 'APPROVE');
+  const dec = { id: 'FAST-003', path: recEntry.path, line: recEntry.line, status: 'BY_DESIGN', comment_id: 105 }, res = prep({ plan: { decisions: [dec] } }).apply(parseRec());
+  assert.ok(res.event === 'APPROVE' && /BY_DESIGN/.test(res.body)); assert.deepEqual(getRec(res).entries[0], { prior_finding_ref: 'FAST-003', status: 'SUPERSEDED', blocks_automation: false, automation_eligible: false, thread_id: null, maintainer_comment_id: 105 });
+  assert.equal(prep({ plan: { decisions: [{ ...dec, line: 99 }] } }).apply(parseRec()).event, 'REQUEST_CHANGES'); assert.equal(prep().apply(parseFastReviewMarkdown('## Verdict: REQUEST_CHANGES\n\n## Finding FAST-004\n- Path: app.py\n- Line: 7\n- Severity: high\n- Category: correctness\n- Evidence: Missing lock\n- Consequence: Concurrent writes race\n- Fix: Serialize writes', recExp, 'R2')).event, 'REQUEST_CHANGES');
 });

@@ -1,7 +1,5 @@
 # HeadGate Deep Review Prompt
-Review the diff and context first, then use Read/Grep/Glob/git only for high-risk caller/deletion/security/test tracing. Follow `budget-management.md`. Turn 1 uses no tools. Use Turns 2..N-3 for targeted checks. At Turn N-3 stop investigating and submit through Channel A or B with the verdict from `common.md`.
-
+Review diff and context first, then Read/Grep/Glob/git only for high-risk tracing following `budget-management.md` (Turn 1: no tools; Turns 2..N-3: targeted checks; Turn N-3: stop and submit via Channel A/B with `common.md` verdict).
 ## Coverage Lenses
-- **Behavior parity:** trace runtime sequence on conditional/deferred/lazy mounts, changed guards, and effect deps (unmount in-flight state, pre-deferral interaction, stale effect state); static reachability never clears these.
-- **Sibling parity:** diff changed siblings (skeleton/loading variant, cloned twin, ported file + docs).
-- **Test wiring:** follow `### Test Wiring` and common.md rule 6. Missing coverage alone is advisory.
+- **Behavior parity:** trace runtime sequence on conditional/deferred/lazy mounts, changed guards, and effect deps; static reachability never clears these.
+- **Sibling parity:** diff changed siblings (skeleton, cloned twin, ported file + docs). **Test wiring:** follow `### Test Wiring` & common.md rule 4.

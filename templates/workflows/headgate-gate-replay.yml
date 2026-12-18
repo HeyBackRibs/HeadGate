@@ -1,10 +1,5 @@
 name: HeadGate Gate Replay
-on:
-  pull_request: { types: [synchronize] }
+on: { pull_request: { types: [synchronize] } }
 concurrency: { group: "headgate-gate-replay-${{ github.repository }}-${{ github.event.pull_request.number }}", cancel-in-progress: true }
 jobs:
-  gate-replay:
-    name: Gate Replay
-    if: github.event.pull_request.draft != true
-    uses: HeyBackRibs/headgate/.github/workflows/gate-replay.yml@main
-    permissions: { contents: read, pull-requests: read, statuses: write }
+  gate-replay: { name: Gate Replay, if: github.event.pull_request.draft != true, uses: HeyBackRibs/headgate/.github/workflows/gate-replay.yml@main, permissions: { contents: read, pull-requests: read, statuses: write } }

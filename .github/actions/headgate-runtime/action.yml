@@ -1,43 +1,23 @@
 name: HeadGate Runtime
 description: Resolve the trusted HeadGate runtime root and obtain headgatectl
-outputs:
-  path:
-    description: Local filesystem path of the checked-out HeadGate runtime
-    value: ${{ steps.loc.outputs.path }}
+outputs: { path: { description: Local filesystem path of HeadGate runtime, value: "${{ steps.loc.outputs.path }}" } }
 runs:
   using: composite
   steps:
-    - name: Resolve Runtime & Obtain headgatectl
-      id: loc
+    - id: loc
       shell: bash
       run: |
-        set -euo pipefail
-        rt="$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)"
-        td="$RUNNER_TEMP/headgatectl-target"
-        ver="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$rt/tools/headgatectl/Cargo.toml" | head -n1)"
-        case "$(uname -s)-$(uname -m)" in
-          Linux-x86_64) asset="headgatectl-linux-x86_64.tar.gz" ;;
-          Linux-aarch64|Linux-arm64) asset="headgatectl-linux-aarch64.tar.gz" ;;
-          *) asset="" ;;
-        esac
+        set -euo pipefail; rt="$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)"; td="$RUNNER_TEMP/headgatectl-target"
+        ver="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$rt/tools/headgatectl/Cargo.toml" | head -n1)"; asset=""
+        case "$(uname -s)-$(uname -m)" in Linux-x86_64) asset="headgatectl-linux-x86_64.tar.gz" ;; Linux-aarch64|Linux-arm64) asset="headgatectl-linux-aarch64.tar.gz" ;; esac
         mkdir -p "$td/release"
         if [ "${HEADGATE_FORCE_BUILD:-0}" != "1" ] && [ -n "$asset" ]; then
-          tmp="$(mktemp -d)"
-          base="https://github.com/HeyBackRibs/headgate/releases/download/$ver"
-          if curl -fsSL --retry 2 "$base/$asset" -o "$tmp/$asset" \
-            && curl -fsSL --retry 2 "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" \
-            && (cd "$tmp" && awk -v a="$asset" '$2 == a' SHA256SUMS.txt | grep . | sha256sum -c -) \
-            && tar -xzf "$tmp/$asset" -C "$td/release" headgatectl \
-            && chmod +x "$td/release/headgatectl" \
-            && "$td/release/headgatectl" --help >/dev/null; then
+          tmp="$(mktemp -d)"; base="https://github.com/HeyBackRibs/headgate/releases/download/$ver"
+          if curl -fsSL --retry 2 "$base/$asset" -o "$tmp/$asset" && curl -fsSL --retry 2 "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" \
+            && (cd "$tmp" && awk -v a="$asset" '$2==a' SHA256SUMS.txt | grep . | sha256sum -c -) \
+            && tar -xzf "$tmp/$asset" -C "$td/release" headgatectl && chmod +x "$td/release/headgatectl" && "$td/release/headgatectl" --help >/dev/null; then
             echo "Downloaded prebuilt $asset ($ver)"
-          else
-            CARGO_TARGET_DIR="$td" cargo build --release --manifest-path "$rt/tools/headgatectl/Cargo.toml"
-          fi
+          else CARGO_TARGET_DIR="$td" cargo build --release --locked --manifest-path "$rt/tools/headgatectl/Cargo.toml"; fi
           rm -rf "$tmp" || true
-        else
-          CARGO_TARGET_DIR="$td" cargo build --release --manifest-path "$rt/tools/headgatectl/Cargo.toml"
-        fi
-        echo "path=$rt" >> "$GITHUB_OUTPUT"
-        echo "HEADGATECTL_BIN=$td/release/headgatectl" >> "$GITHUB_ENV"
-        echo "$td/release" >> "$GITHUB_PATH"
+        else CARGO_TARGET_DIR="$td" cargo build --release --locked --manifest-path "$rt/tools/headgatectl/Cargo.toml"; fi
+        echo "path=$rt" >> "$GITHUB_OUTPUT"; echo "HEADGATECTL_BIN=$td/release/headgatectl" >> "$GITHUB_ENV"; echo "$td/release" >> "$GITHUB_PATH"
