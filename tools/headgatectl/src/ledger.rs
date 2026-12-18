@@ -625,50 +625,54 @@ pub fn canonicalize_verdict_line(body: &str, event: &str) -> Result<String, Stri
     Ok(format!("{vline}\n\n{body}"))
 }
 
-pub fn contains_id_token(haystack: &str, id: &str) -> bool {
-    if id.is_empty() {
-        return false;
-    }
-    let (b, mut off, is_id) = (haystack.as_bytes(), 0, |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'));
-    while let Some(pos) = haystack[off..].find(id) {
-        let (s, e) = (off + pos, off + pos + id.len());
-        if (s == 0 || !is_id(b[s - 1])) && (e == b.len() || !is_id(b[e])) {
-            return true;
-        }
-        off = s + 1;
-    }
-    false
-}
-
 fn registry_blocks_approve(registry_path: &Path, body: &str) -> Option<String> {
-    let reg: Value = serde_json::from_str(&fs::read_to_string(registry_path).ok()?).ok()?;
-    let st = jstr(&reg, "status");
-    if st != "ok" {
-        return Some(format!("registry status is \"{st}\" (stance-lock data incomplete)"));
+    let Ok(reg) = fs::read_to_string(registry_path).and_then(|s| serde_json::from_str::<Value>(&s).map_err(Into::into))
+    else {
+        return Some("registry unreadable".into());
+    };
+    if jstr(&reg, "status") != "ok" {
+        return Some("registry status is incomplete".into());
     }
-    let blockers: Vec<Vec<String>> = reg
-        .get("entries")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter(|e| {
-                    e.get("active").and_then(Value::as_bool) == Some(true)
-                        && jstr(e, "currency") == "current_head"
-                        && is_blocking_sev(e)
-                        && !matches!(
-                            jstr(e, "resolution_latest").to_ascii_uppercase().as_str(),
-                            "RESOLVED" | "RETRACTED" | "SUPERSEDED"
-                        )
-                })
-                .map(|e| {
-                    e.get("ids")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                        .unwrap_or_default()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let Some(entries) = reg["entries"].as_array() else { return Some("missing registry entries".into()) };
+    let mut blockers = Vec::new();
+    for e in entries {
+        if e["active"] != true
+            || jstr(e, "currency") != "current_head"
+            || !is_blocking_sev(e)
+            || matches!(
+                jstr(e, "resolution_latest").to_ascii_uppercase().as_str(),
+                "RESOLVED" | "RETRACTED" | "SUPERSEDED"
+            )
+        {
+            continue;
+        }
+        let ids: Vec<_> = e["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if ids.is_empty() {
+            return Some("missing blocker identity".into());
+        }
+        let name = ids.join(", ");
+        let shared = entries
+            .iter()
+            .filter(|other| {
+                other["ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|id| ids.iter().any(|a| a.eq_ignore_ascii_case(id)))
+            })
+            .count()
+            > 1;
+        let key = if shared {
+            format!("{name} ({}:{}, r{})", jstr(e, "path"), e["line"], e["first_seen_round"])
+        } else {
+            name
+        };
+        if blockers.contains(&key) {
+            return Some("ambiguous blocker identity".into());
+        }
+        blockers.push(key);
+    }
     if blockers.is_empty() {
         return None;
     }
@@ -678,12 +682,11 @@ fn registry_blocks_approve(registry_path: &Path, body: &str) -> Option<String> {
         for e in parsed.get("entries").and_then(Value::as_array).into_iter().flatten() {
             if matches!(jstr(e, "status").to_ascii_uppercase().as_str(), "RESOLVED" | "RETRACTED" | "SUPERSEDED") {
                 let ref_s = jstr(e, "prior_finding_ref");
-                resolved.extend(blockers.iter().flatten().filter(|id| contains_id_token(ref_s, id)).cloned());
+                resolved.insert(ref_s.to_string());
             }
         }
     }
-    let rem: Vec<String> =
-        blockers.into_iter().filter(|ids| !ids.iter().any(|id| resolved.contains(id))).flatten().collect();
+    let rem: Vec<String> = blockers.into_iter().filter(|id| !resolved.contains(id)).collect();
     (!rem.is_empty()).then(|| format!("open current-head critical/high findings ({}) are not resolved", rem.join(", ")))
 }
 
@@ -744,6 +747,32 @@ pub fn validate_review_submission(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_head_veto_needs_exact_resolution_of_each_reused_id() {
+        let file = std::env::temp_dir().join(format!("hg-current-{}.json", std::process::id()));
+        let entry = |line| {
+            json!({
+                "ids": ["FAST-004"], "severity": "high", "currency": "current_head", "active": true,
+                "path": "policy.yml", "line": line, "first_seen_round": 1,
+            })
+        };
+        let snapshot = json!({"status": "ok", "entries": [entry(10), entry(14)]});
+        fs::write(&file, snapshot.to_string()).unwrap();
+        let rejects = |refs: &[&str]| {
+            let entries =
+                refs.iter().map(|id| json!({"prior_finding_ref":id, "status":"RESOLVED"})).collect::<Vec<_>>();
+            let body = format!("```json-reconciliation\n{}\n```", json!({"entries":entries}));
+            registry_blocks_approve(&file, &body).is_some()
+        };
+        let a = "FAST-004 (policy.yml:10, r1)";
+        let b = "FAST-004 (policy.yml:14, r1)";
+        assert!(rejects(&["FAST-004"]));
+        assert!(rejects(&[a]));
+        assert!(!rejects(&[a, b]));
+        fs::remove_file(&file).unwrap();
+        assert!(rejects(&[a, b]));
+    }
+
     #[test]
     fn ledger_extract_sanitize_verdict_and_guard_invariants() {
         let exp = ExpectedRepo { repository: "owner/repo".into(), pr_number: 42, head_sha: "abc123".into() };

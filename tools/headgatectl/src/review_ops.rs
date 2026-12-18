@@ -3,11 +3,12 @@ use crate::classify::{is_governance_path, is_security_path};
 use crate::github_output::{append_outputs, resolve_output_path};
 use crate::ledger::{
     canonicalize_verdict_line, coerce_legacy_findings_ledger, decode_base64, extract_json_findings_ledger,
-    reframe_raw_ledger_to_base64, render_findings_ledger_comment, render_summary_markdown, summarize_ledger,
-    validate_findings_ledger, validate_review_submission, ExpectedRepo, LedgerJsonResult,
+    parse_verdict_line, reframe_raw_ledger_to_base64, render_findings_ledger_comment, render_summary_markdown,
+    summarize_ledger, validate_findings_ledger, validate_review_submission, ExpectedRepo, LedgerJsonResult,
 };
 use crate::preflight::{AnalyzerRun, PreflightReport};
 use crate::preflight_rules::{analyze_file, is_analyzable_source};
+use crate::reconcile::extract_and_validate_reconciliation;
 use crate::util::{
     bot_head, env_opt, extract_fence_blocks, fetch_paginated, gh_api_bytes, is_blocking_sev, jptr, jstr, req_env,
     write_str, BOT_LOGIN,
@@ -574,6 +575,30 @@ pub fn cmd_ledger() -> Result<(), String> {
     )
 }
 
+fn recover_payload(body: &str, exp: &ExpectedRepo, risk: &str, reg: Option<&Path>) -> Option<Value> {
+    // Only recover a complete review. An interrupted or degraded draft is never an implicit approval.
+    let verdict = parse_verdict_line(body)?;
+    let LedgerJsonResult::Ok(val) = extract_json_findings_ledger(body) else { return None };
+    let ledger = validate_findings_ledger(&val, exp).ok()?;
+    let findings = ledger["findings"].as_array()?;
+    let prior = extract_and_validate_reconciliation(body, &exp.pr_number.to_string(), &exp.head_sha).ok()?;
+    let event = if findings.iter().any(is_blocking_sev)
+        || prior.is_some_and(|p| p.entries.iter().any(|e| e.blocks_automation))
+    {
+        "REQUEST_CHANGES"
+    } else if findings.is_empty() && verdict.event == "REQUEST_CHANGES" {
+        return None;
+    } else if !matches!(risk.trim(), "R0" | "R1" | "R2") || verdict.event == "COMMENT" {
+        "COMMENT"
+    } else {
+        "APPROVE"
+    };
+    let canonical = canonicalize_verdict_line(&reframe_raw_ledger_to_base64(body), event).ok()?;
+    let payload = json!({ "commit_id": exp.head_sha, "event": event, "body": canonical });
+    validate_review_submission(&payload, exp, risk, reg).ok()?;
+    Some(payload)
+}
+
 pub fn cmd_recover_review() -> i32 {
     let Ok(exp) = expected_from_env() else { return 65 };
     let exec_file = env_opt("CLAUDE_EXECUTION_FILE")
@@ -587,8 +612,7 @@ pub fn cmd_recover_review() -> i32 {
     };
     let (risk, reg) =
         (env::var("RISK_TIER").unwrap_or_default(), env_opt("HEADGATE_FINDING_REGISTRY").map(PathBuf::from));
-    let human_tier = matches!(risk.trim(), "R3" | "unclassified" | "");
-    let mut bodies = Vec::new();
+    let mut latest = None;
     for item in msgs
         .iter()
         .filter_map(|m| m.pointer("/message/content").or_else(|| m.get("content")).and_then(Value::as_array))
@@ -600,19 +624,11 @@ pub fn cmd_recover_review() -> i32 {
             _ => None,
         };
         if let Some((src, c)) = text.filter(|(_, c)| c.contains("headgate-findings-ledger")) {
-            bodies.push((src, c));
+            latest = Some((src, c));
         }
     }
-    let Some((src, payload)) = bodies.into_iter().rev().find_map(|(src, body)| {
-        let LedgerJsonResult::Ok(val) = extract_json_findings_ledger(body) else { return None };
-        let empty = Vec::new();
-        let fnd = val.get("findings").and_then(Value::as_array).unwrap_or(&empty);
-        let lo = body.to_ascii_lowercase();
-        let ev = if fnd.iter().any(is_blocking_sev) || (!fnd.is_empty() && !human_tier) || lo.contains("needs work") || lo.contains("request_changes") { "REQUEST_CHANGES" }
-            else if !fnd.is_empty() || lo.contains("human review required") || human_tier { "COMMENT" } else { "APPROVE" };
-        let payload = json!({ "commit_id": exp.head_sha, "event": ev, "body": canonicalize_verdict_line(&reframe_raw_ledger_to_base64(body), ev).ok()? });
-        validate_review_submission(&payload, &exp, &risk, reg.as_deref()).ok().map(|()| (src, payload))
-    }) else { return 0 };
+    let Some((src, body)) = latest else { return 0 };
+    let Some(payload) = recover_payload(body, &exp, &risk, reg.as_deref()) else { return 0 };
     if fetch_paginated(&reviews_ep(&exp)).is_ok_and(|revs| {
         revs.iter().any(|r| {
             bot_head(r, &exp.head_sha) && reframe_raw_ledger_to_base64(jstr(r, "body")) == jstr(&payload, "body")
@@ -950,6 +966,51 @@ pub fn cmd_review(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_distinguishes_advice_blockers_and_incomplete_reviews() {
+        let exp = ExpectedRepo { repository: "sample/app".into(), pr_number: 29, head_sha: "abc".into() };
+        let review = |severity: &str| {
+            let findings: Vec<_> = (!severity.is_empty())
+                .then(|| {
+                    finding_entry(
+                        "FAST-003".into(),
+                        "correctness",
+                        severity,
+                        "medium",
+                        "model".into(),
+                        "review.js".into(),
+                        1,
+                        "A resolution matches two records.".into(),
+                        "Bind the exact record.",
+                        None,
+                        "summary",
+                    )
+                })
+                .into_iter()
+                .collect();
+            let ledger = render_findings_ledger_comment(&json!({
+                "schema_version": 1, "repository": exp.repository, "pr_number": 29, "head_sha": "abc", "findings": findings,
+            }));
+            format!("## Verdict: Needs Work\n\n{ledger}")
+        };
+        let advice = review("medium");
+        let recovered = recover_payload(&advice, &exp, "R2", None).unwrap();
+        assert_eq!(recovered["event"], "APPROVE");
+        assert!(jstr(&recovered, "body").starts_with("## Verdict: Ship It"));
+        assert_eq!(recover_payload(&advice, &exp, "R3", None).unwrap()["event"], "COMMENT");
+        let high = review("high").replace("Needs Work", "Ship It");
+        assert_eq!(recover_payload(&high, &exp, "R0", None).unwrap()["event"], "REQUEST_CHANGES");
+        assert!(recover_payload(&review(""), &exp, "R1", None).is_none());
+        assert!(recover_payload(&review("unparseable"), &exp, "R1", None).is_none());
+        let pending = advice
+            + r#"
+```json-reconciliation
+{"pr":29,"head_sha":"abc","reconciliation_failed":false,"entries":[{"prior_finding_ref":"FAST-001","thread_id":null,"status":"STILL OPEN","automation_eligible":false,"blocks_automation":true}]}
+```"#;
+        assert_eq!(recover_payload(&pending, &exp, "R2", None).unwrap()["event"], "REQUEST_CHANGES");
+        assert!(recover_payload(&pending.replace("abc", "wrong"), &exp, "R2", None).is_none());
+    }
+
     #[test]
     fn review_post_endpoint_and_sample_dry_run_work() {
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).into()).collect::<Vec<String>>();

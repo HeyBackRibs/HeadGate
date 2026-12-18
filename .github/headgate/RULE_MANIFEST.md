@@ -2,7 +2,7 @@
 | Area / IDs | Contract | Canonical Source |
 |---|---|---|
 | Role & sequence | Direct peer reviewer; context -> impact-chain -> 1 guarded review | `.github/headgate/CLAUDE.md`, `impact-chain.md` |
-| Governance policy | `.github/**`, `.headgate.yml`, `CODEOWNERS`, `go.mod` -> R3 | `.github/headgate/CLAUDE.md`, `classify.rs` |
+| Governance policy | `.github/**`, `.headgate.yml`, `CODEOWNERS`, `go.mod` default to R3 under the shared classifier | `.github/headgate/CLAUDE.md`, `classify.rs` |
 | Submission & ledger | `headgatectl submit-review` or `gh api --input -` + base64 ledger | `review-protocol.md`, `prompts/common.md` |
 | Verdict & calibration | Severity + tier matrix; feedback nudge; reconciliation | `review-protocol.md`, `severity.md`, `voice-and-tone.md` |
 | Budget & lenses | Turn N-3 stop rule; Behavior/Sibling parity; Test wiring | `budget-management.md`, `prompts/{standard,deep}.md` |
