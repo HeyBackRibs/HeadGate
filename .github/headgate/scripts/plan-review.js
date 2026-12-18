@@ -32,13 +32,35 @@ function planReview({ reviews, head, audit, newDecision = false }) {
   const complete = reviews.filter(r => r.state !== 'DISMISSED'
     && !(r.findings.length === 0 && /^HeadGate could not complete this review: .*\(degraded\)\./m.test(r.body))
     && !(r.findings.length && r.findings.every(f => f.id?.startsWith('PF-'))));
-  const round = new Set(complete.map(r => r.commit_id)).size + 1;
+  // An additional verification of a new maintainer disposition consumes a
+  // round even if no code changed. Multiple decisions in one pass count once.
+  const revisions = new Set();
+  const dispositions = new Set();
+  let round = 1;
+  for (const r of complete) {
+    const previousCount = dispositions.size;
+    for (const [, payload] of (r.body || '').matchAll(/^```json-reconciliation\s*\n([\s\S]*?)^```[ \t]*$/gm)) {
+      const data = JSON.parse(payload);
+      if (data.head_sha !== r.commit_id) continue;
+      for (const e of data.entries || []) {
+        if (Number.isSafeInteger(e.maintainer_comment_id)) dispositions.add(e.maintainer_comment_id);
+      }
+    }
+    if (!revisions.has(r.commit_id) || dispositions.size !== previousCount) round++;
+    revisions.add(r.commit_id);
+  }
   const previous = complete.at(-1)?.commit_id;
   if (previous && !sha.test(previous)) throw new Error('Missing prior review commit');
   let phase = ['full', 'verify', 'final'][round - 1] || 'handoff';
   if (audit) phase = 'audit';
   else if (previous === head && !newDecision) phase = 'reuse';
   return { round, phase, previous };
+}
+
+function completedGate(statuses, latest) {
+  const gate = statuses.find(s => s.context === 'headgate/gate');
+  return Boolean(gate && ['success', 'failure'].includes(gate.state)
+    && !gate.description?.startsWith('[replay:') && Date.parse(gate.created_at) >= Date.parse(latest.submitted_at));
 }
 
 function sameFile(from, head, file, run = git) {
@@ -99,6 +121,11 @@ function main(env = process.env) {
   const audit = env.GITHUB_EVENT_NAME === 'workflow_dispatch' && env.REVIEW_MODE === 'audit';
   const plan = { repository: repo, pr_number: number, head_sha: head, decisions,
     ...planReview({ reviews, head, audit, newDecision }) };
+  // A review can be published before a required peer fails or the run is interrupted.
+  // Never convert that partial result or a replayed status into a fresh approval.
+  if (plan.phase === 'reuse' && !completedGate(pages(route + '/commits/' + head + '/statuses'), reviews.at(-1))) {
+    plan.phase = 'handoff';
+  }
   const { phase, round } = plan;
   const proceed = !['handoff', 'reuse'].includes(phase);
   if (proceed) {
@@ -117,4 +144,4 @@ function main(env = process.env) {
 }
 
 if (require.main === module) main();
-module.exports = { appReviews, planReview, sameFile, scopedContext };
+module.exports = { appReviews, planReview, sameFile, scopedContext, completedGate };

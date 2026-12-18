@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { planReview, appReviews, scopedContext, sameFile } = require('./plan-review');
+const { planReview, appReviews, scopedContext, sameFile, completedGate } = require('./plan-review');
 
 const repo = 'example-org/sample-app';
 const sha = n => String(n).padStart(40, '0');
@@ -69,4 +69,25 @@ test('unchanged file matches an exact tracked path and blob, never a pattern or 
   assert.equal(sameFile(sha(1), sha(2), 'a*.js', git), false);
   assert.equal(sameFile(sha(1), sha(3), 'a*.js', git), true);
   assert.equal(sameFile(sha(1), sha(2), 'absent', () => ''), false);
+});
+
+test('a new disposition on the same revision consumes a verification round', () => {
+  const row = review(1);
+  const decision = id => ({ ...row, id, body: row.body + '\n```json-reconciliation\n' + JSON.stringify({
+    head_sha: row.commit_id, entries: [{ maintainer_comment_id: id }],
+  }) + '\n```' });
+  const check = rows => planReview({ reviews: history(...rows), head: sha(1), newDecision: true });
+  assert.equal(check([row]).phase, 'verify');
+  assert.equal(check([row, decision(2)]).phase, 'final');
+  assert.equal(check([row, decision(2), decision(3)]).phase, 'handoff');
+});
+
+test('reuse requires an actual completed gate newer than the review', () => {
+  const latest = review(2);
+  const gate = { context: 'headgate/gate', state: 'success', created_at: review(3).submitted_at };
+  assert.ok(completedGate([gate], latest));
+  assert.ok(!completedGate([], latest));
+  for (const fields of [{ description: '[replay:abc] old' }, { state: 'pending' }, { created_at: review(1).submitted_at }]) {
+    assert.ok(!completedGate([{ ...gate, ...fields }, gate], latest));
+  }
 });

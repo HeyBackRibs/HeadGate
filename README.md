@@ -69,7 +69,7 @@ The first review covers the full PR. The second and third check prior blockers a
 
 Only critical and high findings block on severity. Give a reachable trigger, code evidence, material impact and a reproduction or causal chain. Medium findings are advice from R1 up. R2 may include useful low-severity advice. The runner omits info. Existing human gates, deterministic preflight and integrity checks still apply.
 
-After three reviewed commits the ordinary review command stops. Remaining issues go to a maintainer. A new unreviewed commit stays pending. For a full review beyond the limit, run **HeadGate** manually with the PR number and `review_mode=audit`. A failed provider or format check is `INCONCLUSIVE`. Retry after correcting the cause. Use audit if another pass already submitted a review on that commit.
+A new decision verified on the same commit also consumes a round. After three rounds the ordinary review command stops. Remaining issues go to a maintainer. A new unreviewed commit stays pending. For a full review beyond the limit, run **HeadGate** manually with the PR number and `review_mode=audit`. A failed provider or format check is `INCONCLUSIVE`. Retry after correcting the cause. Use audit if another pass already submitted a review on that commit.
 
 Admins and maintainers can post one standalone PR comment per decision. Replace the ID and quoted reason with the actual finding and rationale.
 
