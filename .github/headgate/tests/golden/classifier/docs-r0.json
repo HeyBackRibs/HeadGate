@@ -1,8 +1,1 @@
-{
-  "id": "docs-r0",
-  "covers_branch": "docs_only",
-  "changed_files": ["docs/onboarding-guide.md"],
-  "diff_lines": 24,
-  "expected_risk_tier": "R0",
-  "expected_security_count": 0
-}
+{"id":"docs-r0","covers_branch":"docs_only","changed_files":["docs/onboarding-guide.md"],"diff_lines":24,"expected_risk_tier":"R0","expected_security_count":0}

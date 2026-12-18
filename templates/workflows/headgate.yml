@@ -2,14 +2,6 @@ name: HeadGate
 on:
   pull_request: { types: [opened, reopened, ready_for_review] }
   issue_comment: { types: [created] }
-  workflow_dispatch:
-    inputs:
-      pr_number: { description: "PR number", required: true, type: string }
-      review_mode: { description: "Budget mode: gate, audit, or gate-replay", required: false, default: gate, type: string }
+  workflow_dispatch: { inputs: { pr_number: { description: "PR number", required: true, type: string }, review_mode: { description: "Budget mode: gate, audit, or gate-replay", required: false, default: gate, type: string } } }
 jobs:
-  headgate:
-    name: HeadGate
-    uses: HeyBackRibs/headgate/.github/workflows/review.yml@main
-    permissions: { actions: read, contents: read, issues: write, pull-requests: write, statuses: write, id-token: write }
-    with: { pr_number: "${{ github.event.inputs.pr_number || '' }}", review_mode: "${{ github.event.inputs.review_mode || 'gate' }}" }
-    secrets: inherit
+  headgate: { name: HeadGate, uses: HeyBackRibs/headgate/.github/workflows/review.yml@main, permissions: { actions: read, contents: read, issues: write, pull-requests: write, statuses: write, id-token: write }, with: { pr_number: "${{ github.event.inputs.pr_number || '' }}", review_mode: "${{ github.event.inputs.review_mode || 'gate' }}" }, secrets: inherit }

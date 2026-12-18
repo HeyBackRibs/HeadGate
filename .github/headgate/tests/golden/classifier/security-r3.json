@@ -1,8 +1,1 @@
-{
-  "id": "security-r3",
-  "covers_branch": "security_ge_1500",
-  "changed_files": ["internal/auth/session.go"],
-  "diff_lines": 1600,
-  "expected_risk_tier": "R3",
-  "expected_security_count": 1
-}
+{"id":"security-r3","covers_branch":"security_ge_1500","changed_files":["internal/auth/session.go"],"diff_lines":1600,"expected_risk_tier":"R3","expected_security_count":1}

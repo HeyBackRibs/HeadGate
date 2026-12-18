@@ -1,8 +1,1 @@
-{
-  "id": "band-r2",
-  "covers_branch": "non_security_200_to_2999",
-  "changed_files": ["internal/domain/orders.go"],
-  "diff_lines": 400,
-  "expected_risk_tier": "R2",
-  "expected_security_count": 0
-}
+{"id":"band-r2","covers_branch":"non_security_200_to_2999","changed_files":["internal/domain/orders.go"],"diff_lines":400,"expected_risk_tier":"R2","expected_security_count":0}

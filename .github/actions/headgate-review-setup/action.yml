@@ -1,67 +1,29 @@
 name: HeadGate Setup
 description: Shared setup for HeadGate review jobs
-inputs:
-  app_id: { description: HeadGate GitHub App ID, required: true }
-  app_private_key: { description: HeadGate GitHub App private key, required: true }
-  profile: { description: "Setup profile: basic, full, or security", required: true }
-  has_go: { description: Whether the PR has Go files, required: false, default: "false" }
-  has_frontend: { description: Whether the PR has frontend files, required: false, default: "false" }
-  has_payment_paths: { description: Whether PR touches payment paths, required: false, default: "false" }
-  has_security_files: { description: Whether PR touches security files, required: false, default: "false" }
-outputs:
-  token:
-    description: GitHub App installation token
-    value: ${{ steps.headgate-auth.outputs.token }}
+inputs: { app_id: { required: true }, app_private_key: { required: true }, profile: { required: true }, has_go: { required: false, default: "false" }, has_frontend: { required: false, default: "false" }, has_payment_paths: { required: false, default: "false" }, has_security_files: { required: false, default: "false" } }
+outputs: { token: { value: "${{ steps.headgate-auth.outputs.token }}" } }
 runs:
   using: composite
   steps:
-    - name: Auth
-      id: headgate-auth
-      uses: HeyBackRibs/headgate/.github/actions/headgate-auth@main
-      with:
-        app_id: ${{ inputs.app_id }}
-        app_private_key: ${{ inputs.app_private_key }}
-
-    - name: Install Context & Guard
-      shell: bash
-      env:
-        PROFILE: ${{ inputs.profile }}
-        HAS_GO: ${{ inputs.has_go }}
-        HAS_FRONTEND: ${{ inputs.has_frontend }}
+    - { id: headgate-auth, uses: HeyBackRibs/headgate/.github/actions/headgate-auth@main, with: { app_id: "${{ inputs.app_id }}", app_private_key: "${{ inputs.app_private_key }}" } }
+    - shell: bash
+      env: { PROFILE: "${{ inputs.profile }}", HAS_GO: "${{ inputs.has_go }}", HAS_FRONTEND: "${{ inputs.has_frontend }}" }
       run: |
-        set -euo pipefail
-        RT="$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)"
-        mkdir -p .claude/rules .github/headgate/prompts .claude/knowledge-base
-        [ -f CLAUDE.md ] && printf '\n---\n\n' >> CLAUDE.md
-        cat "$RT/.github/headgate/CLAUDE.md" >> CLAUDE.md
-        for r in constitution review-protocol severity voice-and-tone budget-management impact-chain; do cp "$RT/.github/headgate/.claude/rules/$r.md" .claude/rules/; done
-        cp "$RT/.github/headgate/prompts/"*.md .github/headgate/prompts/
+        set -euo pipefail; RT="$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)"; mkdir -p .claude/rules .github/headgate/prompts .claude/knowledge-base
+        [ -f CLAUDE.md ] && printf '\n---\n\n' >> CLAUDE.md; cat "$RT/.github/headgate/CLAUDE.md" >> CLAUDE.md
+        for r in constitution review-protocol severity voice-and-tone budget-management impact-chain; do cp "$RT/.github/headgate/.claude/rules/$r.md" .claude/rules/; done; cp "$RT/.github/headgate/prompts/"*.md .github/headgate/prompts/
         case "$PROFILE" in
           basic) ;;
-          full)
-            cp -r "$RT/.github/headgate/knowledge-base/security" "$RT/.github/headgate/knowledge-base/domain" .claude/knowledge-base/
-            if [ "$HAS_GO" = "true" ]; then cp "$RT/.github/headgate/.claude/rules/go-review.md" .claude/rules/; cp -r "$RT/.github/headgate/knowledge-base/go" .claude/knowledge-base/; fi
-            if [ "$HAS_FRONTEND" = "true" ]; then cp "$RT/.github/headgate/.claude/rules/frontend-review.md" .claude/rules/; cp -r "$RT/.github/headgate/knowledge-base/frontend" .claude/knowledge-base/; fi ;;
-          security)
-            cp "$RT/.github/headgate/.claude/rules/security-review.md" .claude/rules/
-            cp -r "$RT/.github/headgate/knowledge-base/security" .claude/knowledge-base/ ;;
+          full) cp -r "$RT/.github/headgate/knowledge-base/security" "$RT/.github/headgate/knowledge-base/domain" .claude/knowledge-base/
+            [ "$HAS_GO" = "true" ] && { cp "$RT/.github/headgate/.claude/rules/go-review.md" .claude/rules/; cp -r "$RT/.github/headgate/knowledge-base/go" .claude/knowledge-base/; } || true
+            [ "$HAS_FRONTEND" = "true" ] && { cp "$RT/.github/headgate/.claude/rules/frontend-review.md" .claude/rules/; cp -r "$RT/.github/headgate/knowledge-base/frontend" .claude/knowledge-base/; } || true ;;
+          security) cp "$RT/.github/headgate/.claude/rules/security-review.md" .claude/rules/; cp -r "$RT/.github/headgate/knowledge-base/security" .claude/knowledge-base/ ;;
           *) echo "::error::Unknown HeadGate review setup profile: $PROFILE"; exit 1 ;;
         esac
         CTX="${HEADGATE_CONTEXT_DIR:-$RUNNER_TEMP/headgate-context}"
-        for f in review_context.md prior_headgate_context.json headgate_repo_context.json headgate_features.json headgate_preflight.json headgate_budget.json; do
-          [ -f "$CTX/$f" ] || { echo "::error::HeadGate review context missing $CTX/$f"; exit 1; }
-          cp "$CTX/$f" "$f"
-        done
-        GD="$RUNNER_TEMP/headgate-review-guard"; mkdir -p "$GD"
-        BIN="${HEADGATECTL_BIN:-$RUNNER_TEMP/headgatectl-target/release/headgatectl}"
-        [ -x "$BIN" ] || BIN="$(command -v headgatectl)"
-        REAL_GH="${HEADGATE_REAL_GH:-}"
-        if [ -z "$REAL_GH" ] || [ "$REAL_GH" = "$GD/gh" ]; then
-          NP=""; IFS=':' read -ra PS <<< "$PATH"; for p in "${PS[@]}"; do [ "$p" = "$GD" ] || NP="${NP:+$NP:}$p"; done
-          REAL_GH="$(PATH="$NP" command -v gh 2>/dev/null || true)"
-        fi
-        [ -n "$REAL_GH" ] && [ "$REAL_GH" != "$GD/gh" ] || { echo "::error::HeadGate review setup could not locate real gh binary"; exit 1; }
-        printf '#!/usr/bin/env bash\nset -euo pipefail\nexport HEADGATE_REAL_GH=%q\nexec %q gh-guard -- "$@"\n' "$REAL_GH" "$BIN" > "$GD/gh"
-        chmod +x "$GD/gh"
-        { echo "HEADGATE_RUNTIME=$RT"; echo "HEADGATE_REAL_GH=$REAL_GH"; echo "HEADGATECTL_BIN=$BIN"; } >> "$GITHUB_ENV"
-        echo "$GD" >> "$GITHUB_PATH"
+        for f in review_context.md prior_headgate_context.json headgate_repo_context.json headgate_features.json headgate_preflight.json headgate_budget.json; do [ -f "$CTX/$f" ] || { echo "::error::Missing $CTX/$f"; exit 1; }; cp "$CTX/$f" "$f"; done
+        GD="$RUNNER_TEMP/headgate-review-guard"; mkdir -p "$GD"; BIN="${HEADGATECTL_BIN:-$RUNNER_TEMP/headgatectl-target/release/headgatectl}"; [ -x "$BIN" ] || BIN="$(command -v headgatectl)"
+        REAL_GH="${HEADGATE_REAL_GH:-}"; [ -z "$REAL_GH" ] || [ "$REAL_GH" = "$GD/gh" ] && { NP=""; IFS=':' read -ra PS <<< "$PATH"; for p in "${PS[@]}"; do [ "$p" = "$GD" ] || NP="${NP:+$NP:}$p"; done; REAL_GH="$(PATH="$NP" command -v gh 2>/dev/null || true)"; }
+        [ -n "$REAL_GH" ] && [ "$REAL_GH" != "$GD/gh" ] || { echo "::error::Could not locate real gh binary"; exit 1; }
+        printf '#!/usr/bin/env bash\nset -euo pipefail\nexport HEADGATE_REAL_GH=%q\nexec %q gh-guard -- "$@"\n' "$REAL_GH" "$BIN" > "$GD/gh"; chmod +x "$GD/gh"
+        { echo "HEADGATE_RUNTIME=$RT"; echo "HEADGATE_REAL_GH=$REAL_GH"; echo "HEADGATECTL_BIN=$BIN"; } >> "$GITHUB_ENV"; echo "$GD" >> "$GITHUB_PATH"

@@ -1,9 +1,1 @@
-{
-  "id": "governance-beats-override-r3",
-  "covers_branch": "governance_beats_override",
-  "changed_files": [".github/workflows/ci.yml"],
-  "diff_lines": 40,
-  "risk_override": "risk-override:R1",
-  "expected_risk_tier": "R3",
-  "expected_security_count": 0
-}
+{"id":"governance-beats-override-r3","covers_branch":"governance_beats_override","changed_files":[".github/workflows/ci.yml"],"diff_lines":40,"risk_override":"risk-override:R1","expected_risk_tier":"R3","expected_security_count":0}

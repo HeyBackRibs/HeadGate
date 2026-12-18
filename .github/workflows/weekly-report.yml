@@ -1,9 +1,5 @@
 name: "HeadGate Weekly Report"
-on:
-  workflow_dispatch:
-    inputs:
-      days: { description: "Window size in days", required: false, default: "7" }
-      org: { description: "GitHub org/owner (defaults to repo owner)", required: false, default: "" }
+on: { workflow_dispatch: { inputs: { days: { description: "Window size in days", required: false, default: "7" }, org: { description: "GitHub org/owner", required: false, default: "" } } } }
 permissions: { contents: read, issues: write }
 jobs:
   report:
@@ -11,23 +7,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - id: headgate-auth
-        uses: ./.github/actions/headgate-auth
-        with: { app_id: "${{ secrets.HEADGATE_APP_ID }}", app_private_key: "${{ secrets.HEADGATE_APP_PRIVATE_KEY }}", owner: "${{ inputs.org || github.repository_owner }}" }
-      - env: { GH_TOKEN: "${{ steps.headgate-auth.outputs.token }}", REPORT_DAYS: "${{ inputs.days || '7' }}", REPORT_ORG: "${{ inputs.org || github.repository_owner }}" }
-        run: node .github/headgate/scripts/weekly-report.js > weekly-report.md
+      - { id: headgate-auth, uses: ./.github/actions/headgate-auth, with: { app_id: "${{ secrets.HEADGATE_APP_ID }}", app_private_key: "${{ secrets.HEADGATE_APP_PRIVATE_KEY }}", owner: "${{ inputs.org || github.repository_owner }}" } }
+      - { run: 'node .github/headgate/scripts/weekly-report.js > weekly-report.md', env: { GH_TOKEN: "${{ steps.headgate-auth.outputs.token }}", REPORT_DAYS: "${{ inputs.days || '7' }}", REPORT_ORG: "${{ inputs.org || github.repository_owner }}" } }
       - id: publish
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          T="HeadGate Weekly Report — $(date -u +%Y-%m-%d)"
-          gh label create weekly-report --repo "$GITHUB_REPOSITORY" --color 0E8A16 --force >/dev/null 2>&1 || true
+          T="HeadGate Weekly Report — $(date -u +%Y-%m-%d)"; gh label create weekly-report --repo "$GITHUB_REPOSITORY" --color 0E8A16 --force >/dev/null 2>&1 || true
           E=$(gh issue list --repo "$GITHUB_REPOSITORY" --label weekly-report --state open --search "\"$T\" in:title" --json number,title --jq ".[]|select(.title==\"$T\")|.number" | head -1)
-          if [ -n "$E" ]; then gh issue edit "$E" --repo "$GITHUB_REPOSITORY" --body-file weekly-report.md >/dev/null; URL="https://github.com/$GITHUB_REPOSITORY/issues/$E"
-          else URL=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$T" --label weekly-report --body-file weekly-report.md); fi
-          echo "issue_url=$URL" >> "$GITHUB_OUTPUT"
+          if [ -n "$E" ]; then gh issue edit "$E" --repo "$GITHUB_REPOSITORY" --body-file weekly-report.md >/dev/null; URL="https://github.com/$GITHUB_REPOSITORY/issues/$E"; else URL=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$T" --label weekly-report --body-file weekly-report.md); fi; echo "issue_url=$URL" >> "$GITHUB_OUTPUT"
       - env: { SLACK_BOT_TOKEN: "${{ secrets.SLACK_BOT_TOKEN }}", SLACK_USER_ID: "${{ vars.HEADGATE_REPORT_SLACK_USER }}", URL: "${{ steps.publish.outputs.issue_url }}" }
         run: |
-          [ -n "$SLACK_BOT_TOKEN" ] && [ -n "$SLACK_USER_ID" ] || exit 0
-          CH=$(jq -n --arg u "$SLACK_USER_ID" '{users:$u}' | curl -sf -X POST -H "Authorization: Bearer $SLACK_BOT_TOKEN" -H 'Content-Type: application/json' -d @- https://slack.com/api/conversations.open | jq -r '.channel.id')
-          { echo "Full report: $URL"; echo; sed -E 's/^#+ +(.*)$/*\1*/; s/\*\*([^*]+)\*\*/*\1*/g' weekly-report.md; } > slack.txt
-          jq -Rn --arg c "$CH" --rawfile t slack.txt '{channel:$c,text:$t,unfurl_links:false}' | curl -sf -X POST -H "Authorization: Bearer $SLACK_BOT_TOKEN" -H 'Content-Type: application/json' -d @- https://slack.com/api/chat.postMessage >/dev/null
+          [ -n "$SLACK_BOT_TOKEN" ] && [ -n "$SLACK_USER_ID" ] || exit 0; CH=$(jq -n --arg u "$SLACK_USER_ID" '{users:$u}' | curl -sf -X POST -H "Authorization: Bearer $SLACK_BOT_TOKEN" -H 'Content-Type: application/json' -d @- https://slack.com/api/conversations.open | jq -r '.channel.id')
+          { echo "Full report: $URL"; echo; sed -E 's/^#+ +(.*)$/*\1*/; s/\*\*([^*]+)\*\*/*\1*/g' weekly-report.md; } > slack.txt; jq -Rn --arg c "$CH" --rawfile t slack.txt '{channel:$c,text:$t,unfurl_links:false}' | curl -sf -X POST -H "Authorization: Bearer $SLACK_BOT_TOKEN" -H 'Content-Type: application/json' -d @- https://slack.com/api/chat.postMessage >/dev/null

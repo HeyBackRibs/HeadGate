@@ -1,31 +1,14 @@
 name: HeadGate Auth
 description: Generate a GitHub App token for the HeadGate code review bot
-inputs:
-  app_id: { description: HeadGate GitHub App ID, required: true }
-  app_private_key: { description: HeadGate GitHub App private key (base64-encoded), required: true }
-  owner: { description: Org/owner to scope token to all installation repos, required: false, default: "" }
-outputs:
-  token:
-    description: GitHub App installation token
-    value: ${{ steps.token.outputs.token }}
+inputs: { app_id: { required: true }, app_private_key: { required: true }, owner: { required: false, default: "" } }
+outputs: { token: { value: "${{ steps.token.outputs.token }}" } }
 runs:
   using: composite
   steps:
-    - name: Decode Key
-      id: decode
+    - id: decode
       shell: bash
-      env:
-        ENCODED_KEY: ${{ inputs.app_private_key }}
+      env: { ENCODED_KEY: "${{ inputs.app_private_key }}" }
       run: |
-        pem="$(echo "$ENCODED_KEY" | base64 -d)"
-        while IFS= read -r l; do [ -n "$l" ] && echo "::add-mask::$l"; done <<< "$pem"
-        D="$(dd if=/dev/urandom bs=15 count=1 status=none | base64)"
-        { echo "private_key<<$D"; echo "$pem"; echo "$D"; echo "has_key=true"; } >> "$GITHUB_OUTPUT"
-    - name: Token
-      id: token
-      if: steps.decode.outputs.has_key == 'true'
-      uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
-      with:
-        app-id: ${{ inputs.app_id }}
-        private-key: ${{ steps.decode.outputs.private_key }}
-        owner: ${{ inputs.owner }}
+        pem="$(echo "$ENCODED_KEY" | base64 -d)"; while IFS= read -r l; do [ -n "$l" ] && echo "::add-mask::$l"; done <<< "$pem"
+        D="$(dd if=/dev/urandom bs=15 count=1 status=none | base64)"; { echo "private_key<<$D"; echo "$pem"; echo "$D"; echo "has_key=true"; } >> "$GITHUB_OUTPUT"
+    - { id: token, if: "steps.decode.outputs.has_key == 'true'", uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547, with: { app-id: "${{ inputs.app_id }}", private-key: "${{ steps.decode.outputs.private_key }}", owner: "${{ inputs.owner }}" } }

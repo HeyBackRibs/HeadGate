@@ -1,9 +1,5 @@
 name: HeadGate Reusable Human Gate
-on:
-  workflow_call:
-    secrets:
-      HEADGATE_APP_ID: { required: true }
-      HEADGATE_APP_PRIVATE_KEY: { required: true }
+on: { workflow_call: { secrets: { HEADGATE_APP_ID: { required: true }, HEADGATE_APP_PRIVATE_KEY: { required: true } } } }
 jobs:
   update-gate:
     name: Gate
@@ -12,25 +8,13 @@ jobs:
     timeout-minutes: 2
     permissions: { contents: read, pull-requests: write, statuses: write }
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { ref: "${{ github.event.pull_request.base.sha }}" }
-      - name: HeadGate Auth
-        id: headgate-auth
-        uses: HeyBackRibs/headgate/.github/actions/headgate-auth@main
-        with: { app_id: "${{ secrets.HEADGATE_APP_ID }}", app_private_key: "${{ secrets.HEADGATE_APP_PRIVATE_KEY }}" }
-      - name: Set Gate
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: gh api "repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" -f state=success -f context="headgate/gate" -f description="Human approved"
-      - name: Clear Mirror
-        continue-on-error: true
+      - { uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: { ref: "${{ github.event.pull_request.base.sha }}" } }
+      - { id: headgate-auth, uses: HeyBackRibs/headgate/.github/actions/headgate-auth@main, with: { app_id: "${{ secrets.HEADGATE_APP_ID }}", app_private_key: "${{ secrets.HEADGATE_APP_PRIVATE_KEY }}" } }
+      - { env: { GH_TOKEN: "${{ github.token }}" }, run: 'gh api "repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" -f state=success -f context="headgate/gate" -f description="Human approved"' }
+      - continue-on-error: true
         env: { GH_TOKEN: "${{ github.token }}", APP_TOKEN: "${{ steps.headgate-auth.outputs.token }}" }
         run: |
-          set -euo pipefail
-          repo="${{ github.repository }}"; pr="${{ github.event.pull_request.number }}"; head="${{ github.event.pull_request.head.sha }}"
-          ids=$(gh api --paginate "repos/$repo/pulls/$pr/reviews" --slurp | jq -r --arg h "$head" 'flatten | .[] | select(.user.login=="github-actions[bot]" and .state=="CHANGES_REQUESTED" and .commit_id!=$h) | .id')
-          [ -z "$ids" ] && { echo "::notice::No stale github-actions change-request reviews to dismiss"; exit 0; }
-          msg=$(jq -n '{message:"Clearing stale HeadGate mirror after human approval."}')
-          for id in $ids; do
-            echo "$msg" | gh api "repos/$repo/pulls/$pr/reviews/$id/dismissals" --method PUT --input - --silent \
-              || echo "$msg" | GH_TOKEN="$APP_TOKEN" gh api "repos/$repo/pulls/$pr/reviews/$id/dismissals" --method PUT --input - --silent
-          done
+          set -euo pipefail; repo="${{ github.repository }}"; pr="${{ github.event.pull_request.number }}"; head="${{ github.event.pull_request.head.sha }}"
+          ids=$(gh api --paginate "repos/$repo/pulls/$pr/reviews" --slurp | jq -r --arg h "$head" 'flatten|.[]|select(.user.login=="github-actions[bot]" and .state=="CHANGES_REQUESTED" and .commit_id!=$h)|.id')
+          [ -n "$ids" ] || exit 0; msg=$(jq -n '{message:"Clearing stale HeadGate mirror after human approval."}')
+          for id in $ids; do echo "$msg" | gh api "repos/$repo/pulls/$pr/reviews/$id/dismissals" --method PUT --input - --silent || echo "$msg" | GH_TOKEN="$APP_TOKEN" gh api "repos/$repo/pulls/$pr/reviews/$id/dismissals" --method PUT --input - --silent; done

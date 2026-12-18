@@ -1,13 +1,4 @@
 name: HeadGate Feedback
-on:
-  pull_request_review_comment:
-    types: [created]
+on: { pull_request_review_comment: { types: [created] } }
 jobs:
-  feedback:
-    name: Feedback
-    uses: ./.github/workflows/feedback.yml
-    permissions:
-      contents: read
-      pull-requests: write
-      id-token: write
-    secrets: inherit
+  feedback: { name: Feedback, uses: ./.github/workflows/feedback.yml, permissions: { contents: read, pull-requests: write, id-token: write }, secrets: inherit }

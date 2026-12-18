@@ -1,33 +1,13 @@
 provider: xai
 exclude_patterns: "tools/headgatectl/target/**"
-review_focus: |
-  Rust control plane (tools/headgatectl/), Node review runner (.github/headgate/scripts/run-fast-review.js), reusable workflows (.github/workflows/).
+review_focus: "Rust control plane (tools/headgatectl/), Node review runner (.github/headgate/scripts/run-fast-review.js), reusable workflows (.github/workflows/)."
 additional_rules: |
   - Fail closed on missing, unreadable, or contradictory gate/ledger state; load .headgate.yml and classifiers from base branch
   - Governance paths (.github/**, .headgate.yml, CODEOWNERS, go.mod) force R3; never use ACCESS_TOKEN; preserve parity fixtures
-features:
-  security: required
-  correctness: on
-  concurrency: on
-  missing_tests: on
-  style_quality: warn
-  repo_context: on
-  suggestions: safe_only
-  exhaustive_ledger: on
+features: { security: required, correctness: on, concurrency: on, missing_tests: on, style_quality: warn, repo_context: on, suggestions: safe_only, exhaustive_ledger: on }
 auto-approval:
   enabled: true
-  loop-controls:
-    synchronize-review:
-      enabled: false
-    feedback-rereview:
-      enabled: true
-      max-rounds-per-pr: 3
-      debounce-minutes: 10
-  auto-merge:
-    enabled: true
-    strategy: squash
-    tiers: [R0]
-  auto-approve:
-    tiers: [R0, R1, R2]
-  human-review:
-    tiers: [R3]
+  loop-controls: { synchronize-review: { enabled: false }, feedback-rereview: { enabled: true, max-rounds-per-pr: 3, debounce-minutes: 10 } }
+  auto-merge: { enabled: true, strategy: squash, tiers: [R0] }
+  auto-approve: { tiers: [R0, R1, R2] }
+  human-review: { tiers: [R3] }

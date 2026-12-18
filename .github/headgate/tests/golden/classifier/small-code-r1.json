@@ -1,8 +1,1 @@
-{
-  "id": "small-code-r1",
-  "covers_branch": "small_diff_lt_200",
-  "changed_files": ["internal/util/strings.go"],
-  "diff_lines": 50,
-  "expected_risk_tier": "R1",
-  "expected_security_count": 0
-}
+{"id":"small-code-r1","covers_branch":"small_diff_lt_200","changed_files":["internal/util/strings.go"],"diff_lines":50,"expected_risk_tier":"R1","expected_security_count":0}

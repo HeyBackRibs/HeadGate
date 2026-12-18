@@ -1,25 +1,18 @@
 name: HeadGate
 on:
-  pull_request:
-    types: [opened, reopened, ready_for_review]
-  issue_comment:
-    types: [created]
+  pull_request: { types: [opened, reopened, ready_for_review] }
+  issue_comment: { types: [created] }
   workflow_dispatch:
     inputs:
       pr_number: { description: "PR number for recovery dispatch", required: true, type: string }
       recovery_reason: { description: "Diagnostic reason", required: false, type: string }
       review_mode: { description: "HeadGate budget mode", required: false, default: "gate", type: choice, options: [gate, gate-replay, audit] }
-concurrency:
-  group: headgate-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.run_id }}
-  cancel-in-progress: true
+concurrency: { group: "headgate-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.run_id }}", cancel-in-progress: true }
 jobs:
   headgate:
     name: HeadGate
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     uses: ./.github/workflows/review.yml
     permissions: { actions: read, contents: read, issues: write, pull-requests: write, statuses: write, id-token: write }
-    with:
-      pr_number: ${{ github.event.inputs.pr_number || '' }}
-      recovery_reason: ${{ github.event.inputs.recovery_reason || '' }}
-      review_mode: ${{ github.event.inputs.review_mode || 'gate' }}
+    with: { pr_number: "${{ github.event.inputs.pr_number || '' }}", recovery_reason: "${{ github.event.inputs.recovery_reason || '' }}", review_mode: "${{ github.event.inputs.review_mode || 'gate' }}" }
     secrets: inherit

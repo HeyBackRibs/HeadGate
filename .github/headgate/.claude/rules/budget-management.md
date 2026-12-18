@@ -1,2 +1,2 @@
 # Budget Management
-Turn 1: read diff/context only (no tools). Turns 2..N-3: targeted Read/Grep only for signatures, interfaces, callers, or tests not in diff (never re-read diff/KB or explore). Turn N-3: stop investigating — post comments and submit immediately before hitting turn cap (`N-2..N`). At >=50% turns with open questions, submit confident findings + `question:` comments. Partial submitted review > timed-out missing review.
+Turn 1: read diff/context only. Turns 2..N-3: targeted Read/Grep for signatures/callers/tests. Turn N-3: stop investigating and submit immediately before hitting turn cap (`N-2..N`); at >=50% turns with open questions, submit confident findings + `question:` comments.

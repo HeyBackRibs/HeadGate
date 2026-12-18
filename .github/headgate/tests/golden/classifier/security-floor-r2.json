@@ -1,8 +1,1 @@
-{
-  "id": "security-floor-r2",
-  "covers_branch": "security_lt_1500_floor",
-  "changed_files": ["internal/auth/session.go"],
-  "diff_lines": 300,
-  "expected_risk_tier": "R2",
-  "expected_security_count": 1
-}
+{"id":"security-floor-r2","covers_branch":"security_lt_1500_floor","changed_files":["internal/auth/session.go"],"diff_lines":300,"expected_risk_tier":"R2","expected_security_count":1}

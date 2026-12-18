@@ -1,16 +1,7 @@
-# Grok & Multi-Provider Integration
+# Multi-Provider Routing (Anthropic, xAI Grok & OpenAI)
 
-[`.github/headgate/scripts/run-fast-review.js`](../.github/headgate/scripts/run-fast-review.js) routes review prompts across zero-dependency HTTPS adapters:
-
-| Provider | Default Models | Endpoint & Privacy | Auth Env / Secret |
-| :--- | :--- | :--- | :--- |
-| `xai` (default) | `grok-4.3` (light), `grok-4.7` (full) | `POST /v1/responses` with `store: false` | `XAI_API_KEY` |
-| `anthropic` | `claude-sonnet-4-6`, `claude-opus-4-6` | `POST /v1/messages` | `ANTHROPIC_API_KEY` |
-| `openai-compatible` | `gpt-5.4` (`HEADGATE_MODEL` / `--model`) | `HEADGATE_OPENAI_BASE_URL` / `OPENAI_BASE_URL` `/v1/chat/completions` | `OPENAI_API_KEY` |
-
-## Resolution Priority & Local Runs
-- **Precedence:** CLI `--provider` > `HEADGATE_PROVIDER` env var > base `.headgate.yml` `provider` > default `xai`.
-- **Sample dry run (no keys):** `node scripts/headgate-local-review.js --sample --dry-run`
-- **Local staged/branch review:** `XAI_API_KEY=... node scripts/headgate-local-review.js --provider xai`
-- **Custom OpenAI endpoint:** `HEADGATE_OPENAI_BASE_URL=https://... OPENAI_API_KEY=... node scripts/headgate-local-review.js --provider openai-compatible`
-- **GitHub Actions:** Configure `XAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY` as repository/org secrets passed into reusable workflow callers.
+Resolution precedence: CLI `--provider` > `HEADGATE_PROVIDER` > base `.headgate.yml` `provider` > first configured secret key (`anthropic`, `xai`, `openai-compatible`).
+- **Anthropic Claude** (`ANTHROPIC_API_KEY`): `claude-sonnet-4-6` / `claude-opus-4-6` via `/v1/messages` (and `claude-code-action` for deep/security passes).
+- **xAI Grok** (`XAI_API_KEY`): `grok-4.3` / `grok-4.7` via `/v1/responses` with `store: false` (zero data retention).
+- **OpenAI-compatible** (`OPENAI_API_KEY`): `gpt-5.4` (override via `HEADGATE_MODEL`) at `HEADGATE_OPENAI_BASE_URL` / `OPENAI_BASE_URL` (`/v1/chat/completions`).
+All three providers share one table-driven executor (`PROVS` in `.github/headgate/scripts/run-fast-review.js`) with retry/backoff, truncation rejection, strict markdown parsing, and fail-closed base64 ledger validation.
