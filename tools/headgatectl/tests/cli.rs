@@ -208,3 +208,117 @@ fn gh_guard_rejects_unvalid_or_r3_approve_with_exit_65() {
         .unwrap();
     assert_eq!(out.status.code(), Some(65));
 }
+
+#[cfg(unix)]
+#[test]
+fn submit_review_posts_inline_comments_and_falls_back_on_422() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmp_path("mock-gh-inline");
+    fs::create_dir_all(&dir).unwrap();
+    let mock_gh = dir.join("gh");
+    let rec_ok = dir.join("ok.jsonl");
+    let rec_422 = dir.join("fb.jsonl");
+    fs::write(
+        &mock_gh,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "api" ] && [ "${2:-}" = "repos/o/r/pulls/42/files" ]; then
+  printf '%s\n' '[[{"filename":"a.go","patch":"@@ -4,5 +4,3 @@\n c4\n+new5\n+new6\n-old5\n-old6\n-old7\n-gone8\n"}]]'
+  exit 0
+fi
+if [ "${1:-}" = "api" ] && [ "${2:-}" = "graphql" ]; then
+  printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}\n'
+  exit 0
+fi
+if [ "${1:-}" = "api" ] && [ "${2:-}" = "repos/o/r/pulls/42/reviews" ]; then
+  body=$(cat)
+  printf '%s\n' "$body" >> "$HG_REC_FILE"
+  if [ "${HG_FAIL_422:-0}" = "1" ] && [ ! -f "$HG_FAIL_FLAG" ]; then
+    touch "$HG_FAIL_FLAG"
+    echo "HTTP 422 Unprocessable Entity: Line could not be resolved" >&2
+    exit 1
+  fi
+  printf '{"id":99}\n'
+  exit 0
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+    let b64_ledger = serde_json::json!({
+        "schema_version": 1, "repository": "o/r", "pr_number": 42, "head_sha": "abc123",
+        "findings": [
+            {
+                "id": "F-RIGHT", "category": "correctness", "severity": "high", "confidence": "high",
+                "source_detector": "fast-structured-markdown",
+                "location": { "path": "a.go", "start_line": 5, "end_line": 6 },
+                "evidence": "Missing err check. Consequence: Silent failure.", "suggested_fix": "Return err.",
+                "suggestion": { "applicability": "non_committable_guidance", "state": "withheld", "accepted": null },
+                "duplicate_group": null, "publish_decision": "summary"
+            },
+            {
+                "id": "F-LEFT", "category": "security", "severity": "critical", "confidence": "high",
+                "source_detector": "fast-structured-markdown",
+                "location": { "path": "a.go", "start_line": 8, "end_line": 8 },
+                "evidence": "Removed guard on old line 8.", "suggested_fix": "Keep check.",
+                "suggestion": { "applicability": "non_committable_guidance", "state": "withheld", "accepted": null },
+                "duplicate_group": null, "publish_decision": "summary"
+            }
+        ]
+    })
+    .to_string();
+    let stdin_body =
+        format!("## Verdict: Needs Work | Risk: R2\n\n## Findings\n\n<!-- headgate-findings-ledger {b64_ledger} -->");
+
+    let run_submit = |rec: &PathBuf, fail_422: bool, flag: &PathBuf| {
+        let mut child = headgatectl()
+            .env("PATH", &path_env)
+            .env("GITHUB_REPOSITORY", "o/r")
+            .env("PR_NUMBER", "42")
+            .env("HEAD_SHA", "abc123")
+            .env("RISK_TIER", "R2")
+            .env("HG_REC_FILE", rec)
+            .env("HG_FAIL_422", if fail_422 { "1" } else { "0" })
+            .env("HG_FAIL_FLAG", flag)
+            .args(["submit-review", "--event", "REQUEST_CHANGES", "--body-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(stdin_body.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let out_ok = run_submit(&rec_ok, false, &dir.join("unused.flag"));
+    assert!(out_ok.status.success(), "stderr: {}", String::from_utf8_lossy(&out_ok.stderr));
+    let posted: Value = serde_json::from_str(fs::read_to_string(&rec_ok).unwrap().lines().next().unwrap()).unwrap();
+    let comments = posted["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 2);
+    assert_eq!(
+        (comments[0]["path"].as_str(), comments[0]["line"].as_u64(), comments[0]["side"].as_str()),
+        (Some("a.go"), Some(8), Some("LEFT"))
+    );
+    assert_eq!(
+        (comments[1]["start_line"].as_u64(), comments[1]["line"].as_u64(), comments[1]["side"].as_str()),
+        (Some(5), Some(6), Some("RIGHT"))
+    );
+
+    let out_422 = run_submit(&rec_422, true, &dir.join("422.flag"));
+    assert!(out_422.status.success(), "stderr: {}", String::from_utf8_lossy(&out_422.stderr));
+    let rec_txt = fs::read_to_string(&rec_422).unwrap();
+    let posts: Vec<Value> = rec_txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(posts.len(), 2);
+    assert!(posts[0]["comments"].is_array() && posts[1].get("comments").is_none());
+    assert!(
+        posts[1]["body"].as_str().unwrap().contains("### Findings")
+            && posts[1]["body"].as_str().unwrap().contains("F-RIGHT")
+    );
+}

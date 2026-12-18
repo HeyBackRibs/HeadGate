@@ -2,16 +2,17 @@ use crate::budget::{plan_budget, BudgetInput};
 use crate::classify::{is_governance_path, is_security_path};
 use crate::github_output::{append_outputs, resolve_output_path};
 use crate::ledger::{
-    canonicalize_verdict_line, coerce_legacy_findings_ledger, decode_base64, extract_json_findings_ledger,
-    parse_verdict_line, reframe_raw_ledger_to_base64, render_findings_ledger_comment, render_summary_markdown,
-    summarize_ledger, validate_findings_ledger, validate_review_submission, ExpectedRepo, LedgerJsonResult,
+    canonical_label, canonicalize_verdict_line, coerce_legacy_findings_ledger, decode_base64,
+    extract_json_findings_ledger, parse_verdict_line, reframe_raw_ledger_to_base64, render_findings_ledger_comment,
+    render_summary_markdown, summarize_ledger, validate_findings_ledger, validate_review_submission, ExpectedRepo,
+    LedgerJsonResult,
 };
 use crate::preflight::{AnalyzerRun, PreflightReport};
 use crate::preflight_rules::{analyze_file, is_analyzable_source};
 use crate::reconcile::extract_and_validate_reconciliation;
 use crate::util::{
-    bot_head, env_opt, extract_fence_blocks, fetch_paginated, gh_api_bytes, is_blocking_sev, jptr, jstr, req_env,
-    write_str, BOT_LOGIN,
+    bot_head, env_opt, extract_fence_blocks, fetch_paginated, gh_api_bytes, gh_json, is_blocking_sev, jptr, jstr,
+    req_env, write_str, BOT_LOGIN,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -23,6 +24,9 @@ use std::process::{Command, Stdio};
 
 const PREFLIGHT_MARKER: &str = "<!-- headgate-preflight-review -->";
 const SEC_REG_MARKER: &str = "<!-- headgate-security-pass-registry:v1";
+const MAX_INLINE_COMMENTS: usize = 10;
+const OPEN_THREADS_QUERY: &str = "query($owner: String!, $repo: String!, $pr: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { reviewThreads(first: 100) { nodes { isResolved path line originalLine comments(first: 20) { nodes { author { login } } } } } } } }";
+const FEEDBACK_NUDGE: &str = "> Reply to any inline comment to give feedback: replies get a reaction, questions get an answer, and fixes trigger a re-review.";
 const WIRING_LIMITATION: &str =
     "Name-level CI wiring only; script body, command substance, and test adequacy are not evaluated.";
 type ValidatedLedgers = (Vec<(Option<u64>, Value)>, Vec<String>);
@@ -44,6 +48,32 @@ fn post_review(e: &ExpectedRepo, payload: &Value, silent: bool) -> Result<(), St
     };
     gh_api_bytes(&args, Some(&format!("{payload}\n")))?;
     Ok(())
+}
+fn post_review_with_fallback(
+    e: &ExpectedRepo,
+    risk: &str,
+    primary: &Value,
+    fallback: Option<&Value>,
+    silent: bool,
+) -> Result<(), String> {
+    match post_review(e, primary, silent) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if fallback.is_some()
+                && (err.contains("422") || err.contains("Unprocessable") || err.contains("could not be resolved")) =>
+        {
+            eprintln!("::warning::HeadGate inline review comments rejected by GitHub (HTTP 422); retrying as summary-only review.");
+            let fb = fallback.expect("checked");
+            validate_review_submission(
+                fb,
+                e,
+                risk,
+                env_opt("HEADGATE_FINDING_REGISTRY").map(PathBuf::from).as_deref(),
+            )?;
+            post_review(e, fb, silent)
+        }
+        Err(err) => Err(err),
+    }
 }
 #[allow(clippy::too_many_arguments)]
 fn finding_entry(
@@ -167,12 +197,415 @@ fn should_downgrade_empty_approve(reviews: &[Value], head_sha: &str) -> Option<S
     None
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct DiffVisibleLines {
+    right: BTreeSet<u64>,
+    left: BTreeSet<u64>,
+    right_hunks: Vec<BTreeSet<u64>>,
+    left_hunks: Vec<BTreeSet<u64>>,
+}
+
+impl DiffVisibleLines {
+    fn resolve_anchor(&self, start_line: u64, end_line: u64) -> Option<(&'static str, Option<u64>, u64)> {
+        if start_line == 0 {
+            return None;
+        }
+        if self.right.contains(&start_line) {
+            if end_line > start_line
+                && self.right_hunks.iter().any(|h| h.contains(&start_line) && h.contains(&end_line))
+            {
+                return Some(("RIGHT", Some(start_line), end_line));
+            }
+            return Some(("RIGHT", None, start_line));
+        }
+        if self.left.contains(&start_line) {
+            if end_line > start_line && self.left_hunks.iter().any(|h| h.contains(&start_line) && h.contains(&end_line))
+            {
+                return Some(("LEFT", Some(start_line), end_line));
+            }
+            return Some(("LEFT", None, start_line));
+        }
+        None
+    }
+}
+
+fn normalize_diff_path(mut p: &str) -> &str {
+    loop {
+        if let Some(rest) = p.strip_prefix("./").or_else(|| p.strip_prefix("b/")).or_else(|| p.strip_prefix("a/")) {
+            p = rest;
+        } else {
+            return p;
+        }
+    }
+}
+
+fn parse_diff_visible_lines(patch: &str) -> DiffVisibleLines {
+    let mut vis = DiffVisibleLines::default();
+    let (mut old_line, mut new_line) = (None::<u64>, None::<u64>);
+    for raw in patch.lines() {
+        if raw.starts_with("@@ ") {
+            old_line = raw.find('-').and_then(|i| raw[i + 1..].split([',', ' ']).next()).and_then(|s| s.parse().ok());
+            new_line = raw.find('+').and_then(|i| raw[i + 1..].split([',', ' ']).next()).and_then(|s| s.parse().ok());
+            vis.right_hunks.push(BTreeSet::new());
+            vis.left_hunks.push(BTreeSet::new());
+        } else if old_line.is_some() || new_line.is_some() {
+            if raw.starts_with('\\') {
+                continue;
+            }
+            if raw.starts_with('+') && !raw.starts_with("+++") {
+                if let Some(cur) = new_line {
+                    vis.right.insert(cur);
+                    if let Some(h) = vis.right_hunks.last_mut() {
+                        h.insert(cur);
+                    }
+                    new_line = Some(cur + 1);
+                }
+            } else if raw.starts_with('-') && !raw.starts_with("---") {
+                if let Some(cur) = old_line {
+                    vis.left.insert(cur);
+                    if let Some(h) = vis.left_hunks.last_mut() {
+                        h.insert(cur);
+                    }
+                    old_line = Some(cur + 1);
+                }
+            } else if raw.starts_with(' ') || raw.is_empty() {
+                if let Some(cur) = new_line {
+                    vis.right.insert(cur);
+                    if let Some(h) = vis.right_hunks.last_mut() {
+                        h.insert(cur);
+                    }
+                    new_line = Some(cur + 1);
+                }
+                if let Some(cur) = old_line {
+                    vis.left.insert(cur);
+                    if let Some(h) = vis.left_hunks.last_mut() {
+                        h.insert(cur);
+                    }
+                    old_line = Some(cur + 1);
+                }
+            }
+        }
+    }
+    vis
+}
+
+fn fetch_visible_diff_lines(expected: &ExpectedRepo) -> BTreeMap<String, DiffVisibleLines> {
+    let mut visible = BTreeMap::new();
+    for f in fetch_paginated(&format!("repos/{}/pulls/{}/files", expected.repository, expected.pr_number))
+        .unwrap_or_default()
+    {
+        let (n, p) = (normalize_diff_path(jstr(&f, "filename")), jstr(&f, "patch"));
+        if !n.is_empty() && !p.is_empty() {
+            visible.insert(n.into(), parse_diff_visible_lines(p));
+        }
+    }
+    visible
+}
+
+fn fetch_open_bot_threads(expected: &ExpectedRepo) -> HashSet<(String, u64)> {
+    let mut out = HashSet::new();
+    let Some((owner, name)) = expected.repository.split_once('/') else {
+        return out;
+    };
+    let Ok(resp) = gh_json::<Value>(&[
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={OPEN_THREADS_QUERY}"),
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("repo={name}"),
+        "-F",
+        &format!("pr={}", expected.pr_number),
+    ]) else {
+        return out;
+    };
+    let bot_short = BOT_LOGIN.trim_end_matches("[bot]");
+    for t in
+        resp.pointer("/data/repository/pullRequest/reviewThreads/nodes").and_then(Value::as_array).into_iter().flatten()
+    {
+        if t.get("isResolved").and_then(Value::as_bool) != Some(false) {
+            continue;
+        }
+        let path = normalize_diff_path(jstr(t, "path"));
+        let Some(line) =
+            t.get("line").and_then(Value::as_u64).or_else(|| t.get("originalLine").and_then(Value::as_u64))
+        else {
+            continue;
+        };
+        if path.is_empty() || line == 0 {
+            continue;
+        }
+        let has_bot = t
+            .pointer("/comments/nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|c| matches!(jptr(c, "/author/login"), l if l == BOT_LOGIN || l == bot_short));
+        if has_bot {
+            out.insert((path.into(), line));
+        }
+    }
+    out
+}
+
+fn sev_rank(sev: &str) -> u8 {
+    match sev {
+        "critical" => 0,
+        "high" => 1,
+        "medium" => 2,
+        "low" => 3,
+        "info" => 4,
+        _ => 5,
+    }
+}
+
+fn format_inline_comment(f: &Value) -> String {
+    let sev_lc = jstr(f, "severity").to_ascii_lowercase();
+    let label = match sev_lc.as_str() {
+        "critical" | "high" => "issue (blocking):",
+        "medium" => "issue:",
+        "low" => "suggestion:",
+        _ => "nit:",
+    };
+    let sev = sev_lc.to_ascii_uppercase();
+    let (id, cat, ev_full, fix, det) =
+        (jstr(f, "id"), jstr(f, "category"), jstr(f, "evidence"), jstr(f, "suggested_fix"), jstr(f, "source_detector"));
+    let mut parts = vec![format!("**{label}** `[{sev} · {cat}]` (`{id}`)")];
+    if let Some((ev, cons)) = ev_full.split_once(" Consequence: ") {
+        parts.push(ev.trim().into());
+        if !cons.trim().is_empty() {
+            parts.push(format!("**Why it matters:** {}", cons.trim()));
+        }
+    } else if !ev_full.trim().is_empty() {
+        parts.push(ev_full.trim().into());
+    }
+    if !fix.trim().is_empty() {
+        parts.push(format!("**Fix:** {}", fix.trim()));
+    }
+    if det.starts_with("deterministic-preflight:") {
+        parts.push(format!("_Detector: `{det}`_"));
+    }
+    parts.join("\n\n")
+}
+
+fn append_finding_bullets(lines: &mut Vec<String>, indices: &[usize], findings: &[Value]) {
+    for &idx in indices {
+        let f = &findings[idx];
+        let (sev, path, start, end, ev, fix) = (
+            jstr(f, "severity").to_ascii_uppercase(),
+            jptr(f, "/location/path"),
+            f.pointer("/location/start_line").and_then(Value::as_u64).unwrap_or(0),
+            f.pointer("/location/end_line").and_then(Value::as_u64).unwrap_or(0),
+            jstr(f, "evidence"),
+            jstr(f, "suggested_fix"),
+        );
+        let loc = if end > start {
+            format!("{path}:{start}-{end}")
+        } else if start > 0 {
+            format!("{path}:{start}")
+        } else {
+            path.into()
+        };
+        lines.push(format!("- **{sev}** `{loc}` (`{}`): {ev} Fix: {fix}", jstr(f, "id")));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_inline_review_payload(
+    raw_body: &str,
+    event: &str,
+    expected: &ExpectedRepo,
+    risk: &str,
+    visible: &BTreeMap<String, DiffVisibleLines>,
+    open_threads: &HashSet<(String, u64)>,
+    max_inline: usize,
+    extra_marker: Option<&str>,
+) -> Result<(Value, Option<Value>), String> {
+    let body_only = || json!({ "commit_id": expected.head_sha, "event": event, "body": raw_body });
+    let raw_val = match extract_json_findings_ledger(raw_body) {
+        LedgerJsonResult::Ok(v) => v,
+        LedgerJsonResult::Missing(_) | LedgerJsonResult::Invalid(_) => return Ok((body_only(), None)),
+    };
+    if visible.is_empty() || parse_verdict_line(raw_body).is_none() {
+        return Ok((body_only(), None));
+    }
+    let mut inline_ledger = validate_findings_ledger(&raw_val, expected)?;
+    let orig_len = inline_ledger["findings"].as_array().map_or(0, Vec::len);
+    if orig_len == 0 {
+        return Ok((body_only(), None));
+    }
+    let mut eligible: Vec<usize> = (0..orig_len)
+        .filter(|&i| {
+            !matches!(
+                jstr(&inline_ledger["findings"][i], "publish_decision"),
+                "duplicate_suppressed" | "artifact_only" | "not_published"
+            )
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Ok((body_only(), None));
+    }
+    eligible.sort_by_key(|&i| (sev_rank(jstr(&inline_ledger["findings"][i], "severity")), i));
+
+    let mut fallback_ledger = inline_ledger.clone();
+    for &i in &eligible {
+        if let Some(obj) = fallback_ledger["findings"][i].as_object_mut() {
+            obj.insert("publish_decision".into(), json!("summary"));
+        }
+    }
+    if let Some(arr) = fallback_ledger["findings"].as_array().cloned() {
+        fallback_ledger["summary"] = summarize_ledger(&arr);
+    }
+
+    let (mut comments, mut seen_keys, mut inline_idxs, mut summary_only) =
+        (Vec::new(), HashSet::new(), Vec::new(), Vec::new());
+    for &i in &eligible {
+        let f = inline_ledger["findings"][i].clone();
+        let norm_path = normalize_diff_path(jptr(&f, "/location/path"));
+        let start = f.pointer("/location/start_line").and_then(Value::as_u64).unwrap_or(0);
+        let end = f.pointer("/location/end_line").and_then(Value::as_u64).unwrap_or(start);
+        let anchor = visible.get(norm_path).and_then(|v| v.resolve_anchor(start, end));
+        let placed = if let Some((side, range_start, line)) = anchor {
+            let dedupe_tok = match jstr(&f, "duplicate_group") {
+                "" => jstr(&f, "id").to_string(),
+                g => g.to_string(),
+            };
+            let key = format!("{norm_path}:{line}:{dedupe_tok}");
+            if comments.len() < max_inline
+                && !open_threads.contains(&(norm_path.to_string(), line))
+                && seen_keys.insert(key)
+            {
+                let mut c = json!({
+                    "path": norm_path,
+                    "line": line,
+                    "side": side,
+                    "body": format_inline_comment(&f),
+                });
+                if let Some(rs) = range_start {
+                    c["start_line"] = json!(rs);
+                    c["start_side"] = json!(side);
+                }
+                comments.push(c);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if let Some(obj) = inline_ledger["findings"][i].as_object_mut() {
+            obj.insert("publish_decision".into(), json!(if placed { "inline" } else { "summary" }));
+        }
+        if placed {
+            inline_idxs.push(i);
+        } else {
+            summary_only.push(i);
+        }
+    }
+    if comments.is_empty() {
+        return Ok((body_only(), None));
+    }
+    let inline_arr = inline_ledger["findings"].as_array().cloned().unwrap_or_default();
+    inline_ledger["summary"] = summarize_ledger(&inline_arr);
+
+    let verdict_line = match parse_verdict_line(raw_body) {
+        Some(p) => raw_body[p.line_start..p.line_end].to_string(),
+        None => format!("## Verdict: {} | Risk: {risk}", canonical_label(event)?),
+    };
+    let sev_breakdown = ["critical", "high", "medium", "low", "info"]
+        .into_iter()
+        .filter_map(|s| {
+            let cnt = inline_idxs.iter().filter(|&&i| jstr(&inline_arr[i], "severity") == s).count();
+            (cnt > 0).then(|| format!("{cnt} {s}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let recon_section: Option<String> = {
+        let hdr = "## Reconciliation";
+        raw_body
+            .starts_with("## Reconciliation\n")
+            .then_some(0)
+            .or_else(|| raw_body.find("\n## Reconciliation\n").map(|i| i + 1))
+            .and_then(|start| {
+                let rest = &raw_body[start..];
+                let after = &rest[hdr.len()..];
+                let end_rel = ["\n```json-reconciliation", "\n<!-- headgate-findings-ledger", "\n## "]
+                    .into_iter()
+                    .filter_map(|m| after.find(m))
+                    .min()
+                    .unwrap_or(after.len());
+                (!after[..end_rel].trim().is_empty()).then(|| rest[..hdr.len() + end_rel].trim_end().to_string())
+            })
+    };
+    let recon_blocks: Vec<String> = extract_fence_blocks(raw_body, "```json-reconciliation", "```")
+        .into_iter()
+        .filter(|b| !b.is_empty())
+        .map(|b| format!("```json-reconciliation\n{b}\n```"))
+        .collect();
+
+    let mut primary_lines = vec![verdict_line.clone(), String::new()];
+    let mut lead = format!("Posted {} inline comment(s) ({sev_breakdown}).", comments.len());
+    if !summary_only.is_empty() {
+        lead.push_str(&format!(" {} additional finding(s) below.", summary_only.len()));
+    }
+    primary_lines.push(lead);
+    if !summary_only.is_empty() {
+        primary_lines.extend([String::new(), "### Additional Findings".into()]);
+        append_finding_bullets(&mut primary_lines, &summary_only, &inline_arr);
+    }
+    if event == "REQUEST_CHANGES" {
+        primary_lines.extend([String::new(), FEEDBACK_NUDGE.into()]);
+    }
+    if let Some(ref rs) = recon_section {
+        primary_lines.extend([String::new(), rs.clone()]);
+    }
+    for rb in &recon_blocks {
+        primary_lines.extend([String::new(), rb.clone()]);
+    }
+    primary_lines.extend([String::new(), render_findings_ledger_comment(&inline_ledger)]);
+    if let Some(m) = extra_marker {
+        primary_lines.extend([String::new(), m.into()]);
+    }
+    let primary = json!({
+        "commit_id": expected.head_sha,
+        "event": event,
+        "body": primary_lines.join("\n"),
+        "comments": comments,
+    });
+
+    let fb_arr = fallback_ledger["findings"].as_array().cloned().unwrap_or_default();
+    let mut fb_lines = vec![verdict_line, String::new(), "### Findings".into()];
+    append_finding_bullets(&mut fb_lines, &eligible, &fb_arr);
+    if event == "REQUEST_CHANGES" {
+        fb_lines.extend([String::new(), FEEDBACK_NUDGE.into()]);
+    }
+    if let Some(ref rs) = recon_section {
+        fb_lines.extend([String::new(), rs.clone()]);
+    }
+    for rb in &recon_blocks {
+        fb_lines.extend([String::new(), rb.clone()]);
+    }
+    fb_lines.extend([String::new(), render_findings_ledger_comment(&fallback_ledger)]);
+    if let Some(m) = extra_marker {
+        fb_lines.extend([String::new(), m.into()]);
+    }
+    let fallback = json!({
+        "commit_id": expected.head_sha,
+        "event": event,
+        "body": fb_lines.join("\n"),
+    });
+    Ok((primary, Some(fallback)))
+}
+
 pub fn cmd_submit_review(
     event: &str,
     body_file: Option<&Path>,
     body_base64: Option<&str>,
     body_stdin: bool,
     empty_findings: bool,
+    no_inline: bool,
 ) -> Result<(), String> {
     let expected = expected_from_env()?;
     if usize::from(body_file.is_some())
@@ -223,6 +656,31 @@ pub fn cmd_submit_review(
         buf
     };
     body = reframe_raw_ledger_to_base64(&body);
+    let has_findings = matches!(
+        extract_json_findings_ledger(&body),
+        LedgerJsonResult::Ok(v) if v.get("findings").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+    );
+    if !empty_findings && !no_inline && has_findings {
+        let visible = fetch_visible_diff_lines(&expected);
+        let open_threads = if visible.is_empty() { HashSet::new() } else { fetch_open_bot_threads(&expected) };
+        let (primary, fallback) = build_inline_review_payload(
+            &body,
+            &ev,
+            &expected,
+            &risk,
+            &visible,
+            &open_threads,
+            MAX_INLINE_COMMENTS,
+            None,
+        )?;
+        validate_review_submission(
+            &primary,
+            &expected,
+            &risk,
+            env_opt("HEADGATE_FINDING_REGISTRY").map(PathBuf::from).as_deref(),
+        )?;
+        return post_review_with_fallback(&expected, &risk, &primary, fallback.as_ref(), false);
+    }
     let payload = json!({ "commit_id": expected.head_sha, "event": ev, "body": body });
     validate_review_submission(
         &payload,
@@ -231,26 +689,6 @@ pub fn cmd_submit_review(
         env_opt("HEADGATE_FINDING_REGISTRY").map(PathBuf::from).as_deref(),
     )?;
     post_review(&expected, &payload, false)
-}
-
-fn parse_diff_visible_right_lines(patch: &str) -> BTreeSet<u64> {
-    let (mut set, mut line) = (BTreeSet::new(), None::<u64>);
-    for raw in patch.lines() {
-        if raw.starts_with("@@ ") {
-            line = raw.find('+').and_then(|i| raw[i + 1..].split([',', ' ']).next()).and_then(|s| s.parse().ok());
-        } else if let Some(cur) = line {
-            if raw.starts_with('\\') {
-                continue;
-            }
-            if (raw.starts_with('+') && !raw.starts_with("+++")) || raw.starts_with(' ') {
-                set.insert(cur);
-                line = Some(cur + 1);
-            } else if !raw.starts_with('-') {
-                line = Some(cur + 1);
-            }
-        }
-    }
-    set
 }
 
 pub fn cmd_submit_preflight(github_output: Option<PathBuf>) -> Result<(), String> {
@@ -282,22 +720,17 @@ pub fn cmd_submit_preflight(github_output: Option<PathBuf>) -> Result<(), String
     if blocking.is_empty() {
         return emit(0, false, false);
     }
-    let mut visible: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-    for f in fetch_paginated(&format!("repos/{}/pulls/{}/files", expected.repository, expected.pr_number))
-        .unwrap_or_default()
-    {
-        let (n, p) = (jstr(&f, "filename"), jstr(&f, "patch"));
-        if !n.is_empty() && !p.is_empty() {
-            visible.insert(n.into(), parse_diff_visible_right_lines(p));
-        }
-    }
+    let visible = fetch_visible_diff_lines(&expected);
     let lf: Vec<Value> = blocking
         .iter()
         .enumerate()
         .filter_map(|(idx, f)| {
-            let (rule_id, fp, line) =
-                (jstr(f, "rule_id"), jstr(f, "path"), f.get("line").and_then(Value::as_u64).unwrap_or(0));
-            if !visible.get(fp).is_some_and(|s| s.contains(&line)) {
+            let (rule_id, fp, line) = (
+                jstr(f, "rule_id"),
+                normalize_diff_path(jstr(f, "path")),
+                f.get("line").and_then(Value::as_u64).unwrap_or(0),
+            );
+            if !visible.get(fp).is_some_and(|s| s.resolve_anchor(line, line).is_some()) {
                 return None;
             }
             let cat = if rule_id.starts_with("SEC-") || rule_id.starts_with("GOSEC-") {
@@ -371,20 +804,19 @@ pub fn cmd_submit_preflight(github_output: Option<PathBuf>) -> Result<(), String
         ));
     }
     lines.extend([String::new(), render_findings_ledger_comment(&ledger), String::new(), PREFLIGHT_MARKER.into()]);
-    let (mut comments, mut seen) = (Vec::new(), HashSet::new());
-    for f in lf.iter().take(12) {
-        let (p, ln) =
-            (jptr(f, "/location/path"), f.pointer("/location/start_line").and_then(Value::as_u64).unwrap_or(0));
-        if seen.insert(format!("{p}:{ln}:{}", jstr(f, "duplicate_group"))) {
-            comments.push(json!({ "path": p, "line": ln, "side": "RIGHT", "body": format!("({}) {}\n\nFix: {}\n\n_Source: {}_", jstr(f, "severity").to_ascii_uppercase(), jstr(f, "evidence"), jstr(f, "suggested_fix"), jstr(f, "source_detector")) }));
-        }
-    }
-    let mut rev = json!({ "commit_id": expected.head_sha, "event": "REQUEST_CHANGES", "body": lines.join("\n") });
-    if !comments.is_empty() {
-        rev["comments"] = Value::Array(comments);
-    }
-    validate_review_submission(&rev, &expected, &risk, None)?;
-    post_review(&expected, &rev, true)?;
+    let open_threads = fetch_open_bot_threads(&expected);
+    let (primary, fallback) = build_inline_review_payload(
+        &lines.join("\n"),
+        "REQUEST_CHANGES",
+        &expected,
+        &risk,
+        &visible,
+        &open_threads,
+        12,
+        Some(PREFLIGHT_MARKER),
+    )?;
+    validate_review_submission(&primary, &expected, &risk, None)?;
+    post_review_with_fallback(&expected, &risk, &primary, fallback.as_ref(), true)?;
     emit(lf.len(), true, false)
 }
 
@@ -966,6 +1398,8 @@ pub fn cmd_review(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::extract_json_findings_ledger;
+
     #[test]
     fn recovery_distinguishes_advice_blockers_and_incomplete_reviews() {
         let exp = ExpectedRepo { repository: "sample/app".into(), pr_number: 29, head_sha: "abc".into() };
@@ -1017,5 +1451,127 @@ mod tests {
         assert!(is_review_post(&s(&["api", "repos/o/r/pulls/42/reviews", "--method", "POST", "--input", "-"])));
         assert!(!is_review_post(&s(&["api", "repos/o/r/issues/42/comments", "--method", "POST", "--input", "-"])));
         assert!(cmd_review(true, true, true, "xai", "", "", &[]).is_ok());
+    }
+
+    #[test]
+    fn diff_visibility_handles_right_left_ranges_and_cross_hunk_fallback() {
+        let patch = concat!(
+            "@@ -5,3 +5,4 @@\n",
+            " ctx5\n",
+            "-deleted6\n",
+            "+added6\n",
+            "+added7\n",
+            " ctx8\n",
+            "@@ -40,2 +41,2 @@\n",
+            " ctx41\n",
+            "+added42\n",
+        );
+        let vis = parse_diff_visible_lines(patch);
+        assert_eq!(vis.resolve_anchor(6, 7), Some(("RIGHT", Some(6), 7)));
+        assert_eq!(vis.resolve_anchor(6, 42), Some(("RIGHT", None, 6)));
+        assert_eq!(vis.resolve_anchor(6, 6), Some(("RIGHT", None, 6)));
+        assert_eq!(vis.resolve_anchor(99, 99), None);
+
+        let left_only = parse_diff_visible_lines("@@ -10,3 +10,1 @@\n keep10\n-gone11\n-gone12\n");
+        assert!(!left_only.right.contains(&11) && !left_only.right.contains(&12));
+        assert_eq!(left_only.resolve_anchor(11, 12), Some(("LEFT", Some(11), 12)));
+        assert_eq!(left_only.resolve_anchor(11, 11), Some(("LEFT", None, 11)));
+    }
+
+    #[test]
+    fn build_inline_review_payload_pins_dedupes_preserves_recon_and_builds_fallback() {
+        let exp = ExpectedRepo { repository: "o/r".into(), pr_number: 42, head_sha: "abc123".into() };
+        let mut visible = BTreeMap::new();
+        visible.insert("a.go".into(), parse_diff_visible_lines("@@ -10,2 +10,5 @@\n c10\n+l11\n+l12\n+l13\n+l14\n"));
+        let open_threads: HashSet<(String, u64)> = [("a.go".into(), 14)].into_iter().collect();
+        let ledger = json!({
+            "schema_version": 1, "repository": "o/r", "pr_number": 42, "head_sha": "abc123",
+            "findings": [
+                {
+                    "id": "F-LOW", "category": "quality", "severity": "low", "confidence": "medium",
+                    "source_detector": "fast-structured-markdown",
+                    "location": { "path": "a.go", "start_line": 11, "end_line": 11 },
+                    "evidence": "Minor naming detail.", "suggested_fix": "Rename var.",
+                    "suggestion": { "applicability": "non_committable_guidance", "state": "withheld", "accepted": null },
+                    "duplicate_group": null, "publish_decision": "summary"
+                },
+                {
+                    "id": "F-CRIT", "category": "security", "severity": "critical", "confidence": "high",
+                    "source_detector": "fast-structured-markdown",
+                    "location": { "path": "./b/a.go", "start_line": 12, "end_line": 13 },
+                    "evidence": "SQL built from string. Consequence: Auth bypass.", "suggested_fix": "Use parameterized query.",
+                    "suggestion": { "applicability": "non_committable_guidance", "state": "withheld", "accepted": null },
+                    "duplicate_group": null, "publish_decision": "summary"
+                },
+                {
+                    "id": "F-OPEN", "category": "correctness", "severity": "high", "confidence": "high",
+                    "source_detector": "fast-structured-markdown",
+                    "location": { "path": "a.go", "start_line": 14, "end_line": 14 },
+                    "evidence": "Open thread exists here.", "suggested_fix": "Fix open thread.",
+                    "suggestion": { "applicability": "non_committable_guidance", "state": "withheld", "accepted": null },
+                    "duplicate_group": null, "publish_decision": "summary"
+                },
+                {
+                    "id": "F-OUT", "category": "missing_tests", "severity": "medium", "confidence": "medium",
+                    "source_detector": "fast-structured-markdown",
+                    "location": { "path": "outside.go", "start_line": 99, "end_line": 99 },
+                    "evidence": "Not in diff.", "suggested_fix": "Add test.",
+                    "suggestion": { "applicability": "non_committable_guidance", "state": "withheld", "accepted": null },
+                    "duplicate_group": null, "publish_decision": "summary"
+                },
+                {
+                    "id": "F-DUP", "category": "quality", "severity": "info", "confidence": "low",
+                    "source_detector": "fast-structured-markdown",
+                    "location": { "path": "a.go", "start_line": 11, "end_line": 11 },
+                    "evidence": "Suppressed dup.", "suggested_fix": "Skip.",
+                    "suggestion": { "applicability": "not_applicable", "state": "not_applicable", "accepted": null },
+                    "duplicate_group": "g1", "publish_decision": "duplicate_suppressed", "carried_from_round": 1
+                }
+            ]
+        });
+        let b64 = render_findings_ledger_comment(&ledger);
+        let raw_body = format!(
+            "## Verdict: Needs Work | Risk: R2\n\n### Findings\n\n- big text\n\n## Reconciliation\n\n- `PRIOR-1`: fixed\n\n```json-reconciliation\n{{\"pr\":42,\"head_sha\":\"abc123\",\"reconciliation_failed\":false,\"entries\":[]}}\n```\n\n{b64}"
+        );
+
+        let (primary, fb) =
+            build_inline_review_payload(&raw_body, "REQUEST_CHANGES", &exp, "R2", &visible, &open_threads, 1, None)
+                .unwrap();
+        let comments = primary["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0]["path"].as_str(), Some("a.go"));
+        assert_eq!(comments[0]["start_line"].as_u64(), Some(12));
+        assert_eq!(comments[0]["line"].as_u64(), Some(13));
+        assert_eq!(comments[0]["side"].as_str(), Some("RIGHT"));
+        let cbody = comments[0]["body"].as_str().unwrap();
+        assert!(cbody.contains("**issue (blocking):**") && cbody.contains("**Why it matters:** Auth bypass."));
+        let pbody = primary["body"].as_str().unwrap();
+        assert!(pbody.contains("Posted 1 inline comment(s) (1 critical)."));
+        assert!(
+            pbody.contains("### Additional Findings")
+                && pbody.contains("F-OPEN")
+                && pbody.contains("F-OUT")
+                && pbody.contains("F-LOW")
+        );
+        assert!(!pbody.contains("F-DUP"));
+        assert!(pbody.contains("## Reconciliation\n\n- `PRIOR-1`: fixed"));
+        assert!(pbody.contains("json-reconciliation"));
+        let LedgerJsonResult::Ok(pl) = extract_json_findings_ledger(pbody) else { panic!("missing ledger") };
+        assert_eq!(pl["summary"]["by_publish_decision"]["inline"].as_u64(), Some(1));
+        assert_eq!(pl["summary"]["by_publish_decision"]["summary"].as_u64(), Some(3));
+        assert_eq!(pl["summary"]["by_publish_decision"]["duplicate_suppressed"].as_u64(), Some(1));
+        assert!(validate_review_submission(&primary, &exp, "R2", None).is_ok());
+
+        let fallback = fb.expect("fallback expected");
+        assert!(fallback.get("comments").is_none());
+        let fbody = fallback["body"].as_str().unwrap();
+        assert!(fbody.contains("## Reconciliation\n\n- `PRIOR-1`: fixed"));
+        assert!(fbody.contains("json-reconciliation"));
+        assert!(validate_review_submission(&fallback, &exp, "R2", None).is_ok());
+        let LedgerJsonResult::Ok(fbl) = extract_json_findings_ledger(fallback["body"].as_str().unwrap()) else {
+            panic!("missing fb ledger");
+        };
+        assert_eq!(fbl["summary"]["by_publish_decision"]["inline"].as_u64(), None);
+        assert_eq!(fbl["summary"]["by_publish_decision"]["summary"].as_u64(), Some(4));
     }
 }
