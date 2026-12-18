@@ -29,12 +29,12 @@ Benchmarked on 2-core 2.30 GHz Linux (10-run median) against the pre-consolidati
 | Behavioral fixture parity (`headgatectl parity --fixtures ...`) | `194.90 ms` | **`3.84 ms`** (`run-fixtures.sh`: `14.00 ms`) | **50.8x faster** |
 | Single-file preflight (`headgatectl preflight --path .../main.rs`) | `77.30 ms` | **`3.17 ms`** (`make demo-preflight`: `9.87 ms`) | **24.4x faster** |
 | 500-file Go preflight (~90.5k LOC clean / ~92.5k LOC func-heavy) | — | **`16.00 ms`** (`11.50 ms` inner) / **`20.63 ms`** (`16.00 ms` inner) | Single-pass bitflags |
-| Tracked codebase size (text, excl. `Cargo.lock`) | `32,954` lines / `161` files | **`10,600` lines** (`111` text files) | **67.8% smaller** |
+| Tracked codebase size (text, excl. `Cargo.lock`) | `32,954` lines / `161` files | **`9,856` lines** (`111` text files) | **70.1% smaller** |
 
 ## Quickstart
 
 ```bash
-make headgatectl-build && make test-all                                       # Build release CLI & run 34 Rust + 8 Node tests
+make headgatectl-build && make test-all                                       # Build release CLI & run 30 Rust + 8 Node tests
 make bench                                                                    # Run 10-iteration reproducible benchmark suite
 node scripts/headgate-local-review.js --sample --dry-run --json               # Zero-key dry-run demo (<10 ms review engine)
 ANTHROPIC_API_KEY=... node scripts/headgate-local-review.js --provider anthropic  # Live review via Anthropic Claude
@@ -91,7 +91,7 @@ Resolution precedence: CLI `--provider` > `HEADGATE_PROVIDER` > base `.headgate.
 
 | Suite | Command | Coverage |
 | :--- | :--- | :--- |
-| Rust Control Plane | `make headgatectl-check` | Format (`fmt`), `clippy -D warnings`, **34 Rust tests** (`22` unit + `7` CLI + `5` golden over `20` fixtures), release build |
+| Rust Control Plane | `make headgatectl-check` | Format (`fmt`), `clippy -D warnings`, **30 Rust tests** (`19` unit + `6` CLI + `5` golden over `20` fixtures), release build |
 | Node.js Runner & CLI | `make test-js` | **8 zero-dependency Node tests** (`run-fast-review.test.js`, `weekly-report.test.js`, `headgate-local-review.test.js`) |
 | Supply-Chain & Replay | `make test-guard && bash .github/headgate/tests/golden/run-fixtures.sh` | `RUNTIME_FILES` audit + golden fixture parity runner |
 

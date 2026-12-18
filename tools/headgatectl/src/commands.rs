@@ -176,19 +176,12 @@ pub fn run_command(command: Command, github_output: Option<PathBuf>) -> Result<C
             ok("check-runtime-deps", "passed", "HeadGate runtime dependency guard passed")
         }
         Command::GhGuard { args } => std::process::exit(cmd_gh_guard(&args)),
-        Command::SubmitReview { event, body_file, body_base64, body_stdin, empty_findings, no_inline } => {
-            cmd_submit_review(
-                &event,
-                body_file.as_deref(),
-                body_base64.as_deref(),
-                body_stdin,
-                empty_findings,
-                no_inline,
-            )
-            .map_err(|e| {
-                eprintln!("::error::HeadGate review submission failed: {e}");
-                std::process::exit(65);
-            })?;
+        Command::SubmitReview { event, body_file, body_base64, body_stdin, empty_findings } => {
+            cmd_submit_review(&event, body_file.as_deref(), body_base64.as_deref(), body_stdin, empty_findings)
+                .map_err(|e| {
+                    eprintln!("::error::HeadGate review submission failed: {e}");
+                    std::process::exit(65);
+                })?;
             ok("submit-review", "completed", "review submitted")
         }
         Command::SubmitPreflight => {
