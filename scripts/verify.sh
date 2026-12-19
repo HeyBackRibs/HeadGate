@@ -62,7 +62,7 @@ js=$full
 while IFS= read -r -d '' file; do
   case "$file" in
     tools/headgatectl/*|Cargo.*|*/Cargo.*|.github/headgate/tests/golden/*) rust=true ;;
-    scripts/*.js|.github/headgate/scripts/*.js|.claude/*) js=true ;;
+    scripts/*.js|.github/headgate/*|.claude/*) js=true ;;
     *.md) ;;
     *) rust=true; js=true ;;
   esac
@@ -75,7 +75,7 @@ if $rust; then
   # Both targets depend on the phony build that just succeeded.
   step headgatectl-parity make -o headgatectl-build headgatectl-parity
 fi
-if $js; then step test-js make test-js; fi
+if $js || $rust; then step test-js make test-js; fi
 if $rust; then step test-guard make -o headgatectl-build test-guard; fi
 
 if [[ -z $steps ]]; then
