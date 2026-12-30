@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('node:fs'), path = require('node:path'), { execFileSync } = require('node:child_process');
 const { buildPrompt, callProvider, parseFastReviewMarkdown, resolveApiKey } = require('../.github/headgate/scripts/run-fast-review');
-const ROOT = path.resolve(__dirname, '..'), MANIFEST = path.join(ROOT, 'tools/headgatectl/Cargo.toml'), BIN_REL = path.join(ROOT, 'tools/headgatectl/target/release/headgatectl');
+const ROOT = path.resolve(__dirname, '..'), MANIFEST = path.join(ROOT, 'tools/headgatectl/Cargo.toml'), BIN_REL = path.join(ROOT, 'tools/headgatectl/target/release/headgatectl'), BIN_DBG = path.join(ROOT, 'tools/headgatectl/target/debug/headgatectl');
 function parseArgs(argv) {
   const o = { sample: false, staged: false, dryRun: false, json: false, help: false, diffRange: '', files: [], provider: '', model: '', riskTier: '' };
   for (let i = 0; i < argv.length; i++) {
@@ -13,7 +13,8 @@ function parseArgs(argv) {
   }
   return o;
 }
-const runCtl = (args, cwd = ROOT) => { const b = process.env.HEADGATECTL_BIN || (fs.existsSync(BIN_REL) ? BIN_REL : null); return execFileSync(b || 'cargo', b ? args : ['run', '--quiet', '--manifest-path', MANIFEST, '--', ...args], { cwd, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }); };
+const resolveCtlBin = () => process.env.HEADGATECTL_BIN || [BIN_DBG, BIN_REL].filter(p => fs.existsSync(p)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0] || null;
+const runCtl = (args, cwd = ROOT) => { const b = resolveCtlBin(); return execFileSync(b || 'cargo', b ? args : ['run', '--quiet', '--manifest-path', MANIFEST, '--', ...args], { cwd, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }); };
 const hasKey = (p, e) => p === 'xai' ? !!(e.XAI_API_KEY || e.HEADGATE_XAI_API_KEY) : p === 'openai-compatible' ? !!(e.OPENAI_API_KEY || e.HEADGATE_OPENAI_API_KEY || e.HEADGATE_API_KEY) : !!(e.ANTHROPIC_API_KEY || e.HEADGATE_ANTHROPIC_API_KEY);
 async function runLocalReview(opts = {}) {
   const env = opts.env || process.env, cwd = opts.cwd || ROOT, ctl = ['review', '--dry-run', '--json'];

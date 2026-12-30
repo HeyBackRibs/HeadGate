@@ -47,20 +47,23 @@ test('clean tree, docs, staged and untracked changes, committed base', t => {
   const plan = run('--base', 'HEAD~1', '--dry-run');
   assert.equal(plan.status, 0, plan.stderr);
   assert.match(plan.stdout, /headgatectl-parity test-js test-guard/);
-  assert.match(run('--dry-run').stdout, /headgatectl-build headgatectl-parity test-js test-guard/);
+  assert.match(run('--dry-run').stdout, /headgatectl-build-dev headgatectl-parity test-js test-guard/);
+  assert.match(run('--release', '--dry-run').stdout, /headgatectl-build headgatectl-parity test-js test-guard/);
   assert.notEqual(run('--base', 'bad-ref').status, 0);
 });
 
 test('full plan, compact success and first failure with bounded tail and complete log', t => {
-  const { run, write, cwd } = fixture(t);
+  const { run, write, cwd, env } = fixture(t);
   const command = write('../make', '#!/bin/sh\necho noisy\n');
   write('scripts/a.js');
   const plan = run('--full', '--dry-run');
-  assert.match(plan.stdout, /headgatectl-fmt headgatectl-lint headgatectl-test headgatectl-build headgatectl-parity test-js test-guard/);
+  assert.match(plan.stdout, /headgatectl-fmt headgatectl-lint headgatectl-test headgatectl-build-dev headgatectl-parity test-js test-guard/);
+  assert.match(run('--full', '--release', '--dry-run').stdout, /headgatectl-fmt headgatectl-lint headgatectl-test headgatectl-build headgatectl-parity test-js test-guard/);
   const ok = run();
   assert.equal(ok.status, 0, ok.stderr);
   assert.match(ok.stdout, /^PASS \[1\/1\].*\n$/);
   assert.doesNotMatch(ok.stdout, /noisy/);
+  assert.deepEqual(fs.readdirSync(env.TMPDIR).filter(n => n.startsWith('headgate-verify.')), []);
   fs.writeFileSync(command, `#!/bin/sh
 echo called >> calls
 echo first-line
@@ -152,7 +155,7 @@ test('PostToolUse formats only the edited Rust file with the crate config', t =>
 
 test('invalid arguments cannot start a build', t => {
   const { run } = fixture(t);
-  for (const args of [['--changed', '--full'], ['--full', '--changed'], ['--base'], ['--base', '--full'], ['--bad']]) {
+  for (const args of [['--changed', '--full'], ['--full', '--changed'], ['--base'], ['--base', '--full'], ['--base', '--release'], ['--bad']]) {
     const result = run(...args);
     assert.equal(result.status, 2, args.join(' '));
     assert.match(result.stderr, /Usage:/);
