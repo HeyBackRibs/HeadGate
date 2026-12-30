@@ -1,5 +1,6 @@
 name: HeadGate Guard
 on: { push: { branches: [main] }, pull_request: { types: [opened, synchronize, reopened, ready_for_review] }, workflow_dispatch: {} }
+concurrency: { group: "${{ github.workflow }}-${{ github.head_ref || github.ref }}", cancel-in-progress: true }
 permissions: { contents: read }
 jobs:
   guard:
@@ -9,4 +10,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-      - run: make headgatectl-build test-guard && bash .github/headgate/tests/golden/run-fixtures.sh
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            tools/headgatectl/target
+          key: cargo-dev-${{ runner.os }}-${{ hashFiles('tools/headgatectl/Cargo.lock', 'tools/headgatectl/Cargo.toml', 'tools/headgatectl/src/**') }}
+          restore-keys: |
+            cargo-dev-${{ runner.os }}-${{ hashFiles('tools/headgatectl/Cargo.lock') }}-
+            cargo-dev-${{ runner.os }}-
+      - run: |
+          cargo build --locked --manifest-path tools/headgatectl/Cargo.toml
+          HEADGATECTL_BIN="$PWD/tools/headgatectl/target/debug/headgatectl" "$PWD/tools/headgatectl/target/debug/headgatectl" check-runtime-deps --root .
+          HEADGATECTL_BIN="$PWD/tools/headgatectl/target/debug/headgatectl" bash .github/headgate/tests/golden/run-fixtures.sh
