@@ -11,7 +11,7 @@ concurrency: { group: "headgate-${{ github.event_name }}-${{ github.event.pull_r
 jobs:
   headgate:
     name: HeadGate
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    if: (github.event_name == 'workflow_dispatch' || vars.HEADGATE_ENABLED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.draft != true)
     uses: ./.github/workflows/review.yml
     permissions: { actions: read, contents: read, issues: write, pull-requests: write, statuses: write, id-token: write }
     with: { pr_number: "${{ github.event.inputs.pr_number || '' }}", recovery_reason: "${{ github.event.inputs.recovery_reason || '' }}", review_mode: "${{ github.event.inputs.review_mode || 'gate' }}" }
