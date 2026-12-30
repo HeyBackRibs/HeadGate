@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-  echo 'Usage: ./scripts/verify.sh [--changed | --full] [--base REF] [--dry-run]' >&2
+  echo 'Usage: ./scripts/verify.sh [--changed | --full] [--base REF] [--release] [--dry-run]' >&2
   exit 2
 }
 
@@ -11,12 +11,14 @@ base=HEAD
 mode=
 full=false
 dry=false
+release=false
 while (($#)); do
   case "$1" in
     --changed|--full)
       [[ -z $mode ]] || usage
       mode=$1
       if [[ $mode == --full ]]; then full=true; fi ;;
+    --release) release=true ;;
     --dry-run) dry=true ;;
     --base)
       [[ -n ${2:-} && $2 != -* ]] || usage
@@ -69,19 +71,28 @@ while IFS= read -r -d '' file; do
 done < "$paths"
 
 if $rust; then
-  for target in headgatectl-fmt headgatectl-lint headgatectl-test headgatectl-build; do
+  if $release; then
+    build_target=headgatectl-build
+    bin="$PWD/tools/headgatectl/target/release/headgatectl"
+  else
+    build_target=headgatectl-build-dev
+    bin="$PWD/tools/headgatectl/target/debug/headgatectl"
+  fi
+  if ! $dry; then export HEADGATECTL_BIN="$bin"; fi
+  for target in headgatectl-fmt headgatectl-lint headgatectl-test "$build_target"; do
     step "$target" make "$target"
   done
-  # Both targets depend on the phony build that just succeeded.
-  step headgatectl-parity make -o headgatectl-build headgatectl-parity
+  # Both targets depend on the phony dev build that was just built (or superseded by --release).
+  step headgatectl-parity make -o headgatectl-build-dev headgatectl-parity
 fi
 if $js || $rust; then step test-js make test-js; fi
-if $rust; then step test-guard make -o headgatectl-build test-guard; fi
+if $rust; then step test-guard make -o headgatectl-build-dev test-guard; fi
 
 if [[ -z $steps ]]; then
   echo 'PASS (docs-only)'
 elif $dry; then
   echo "PLAN:$steps"
 else
+  if [[ -n $logs ]]; then rm -rf "$logs"; fi
   echo "PASS [$count/$count] (${SECONDS}s):$steps"
 fi
